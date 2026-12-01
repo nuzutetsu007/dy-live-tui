@@ -147,6 +147,17 @@ impl Player {
                 .map_err(|err| format!("初始化 mpv 失败: {err}"))?,
         );
 
+        // 软件渲染要把 1080p 缩到窗口大小，默认 lanczos 在这个路径上很贵；
+        // 直播画面用 bilinear 足够，能省掉一大截 CPU。属性不存在就跳过。
+        for (name, value) in [
+            ("scale", "bilinear"),
+            ("dscale", "bilinear"),
+            ("cscale", "bilinear"),
+            ("sws-fast", "yes"),
+        ] {
+            let _ = mpv.set_property(name, value);
+        }
+
         let volume = mpv.get_property::<f64>("volume").unwrap_or(100.0);
         let state = Arc::new(Mutex::new(PlayerState {
             volume,
@@ -379,9 +390,7 @@ fn drain_events(mpv: &Mpv, state: &Mutex<PlayerState>) {
                         .get_property::<String>("video-params/pixelformat")
                         .unwrap_or_default();
                     let vo = mpv.get_property::<String>("vo").unwrap_or_default();
-                    eprintln!(
-                        "dy-live mpv: {width}x{height} vo={vo} hwdec={hwdec} pixel={pixel}"
-                    );
+                    eprintln!("dy-live mpv: {width}x{height} vo={vo} hwdec={hwdec} pixel={pixel}");
                 }
                 let mut st = lock(state);
                 st.file_loaded = true;
@@ -466,6 +475,8 @@ fn render_loop(
     target: Arc<AtomicU64>,
 ) {
     let mut buffer: Vec<u8> = Vec::new();
+    let debug = std::env::var_os("DY_LIVE_DEBUG_MPV").is_some();
+    let mut last_dims = (0, 0);
     while !stop.load(Ordering::Relaxed) {
         wake.wait(Duration::from_millis(50));
         if stop.load(Ordering::Relaxed) {
@@ -509,6 +520,11 @@ fn render_loop(
         };
         if !info.present {
             continue;
+        }
+
+        if debug && last_dims != (width, height) {
+            last_dims = (width, height);
+            eprintln!("dy-live render: {width}x{height} <- {source_w}x{source_h}");
         }
 
         let need = width as usize * height as usize * 4;

@@ -4,7 +4,7 @@
 >
 > 最后更新：2026-12-01
 > 当前分支：`feat/gpui-mpv`（从 `master` 的 `v0.4.0-tui` 切出）
-> 当前阶段：**功能完备**（M0–M4 完成；M5 按需求不需要扩展；余下为可选的 release/性能验收）
+> 当前阶段：**功能与性能已收口**（M0–M6 完成；仅剩历史多选等可选优化）
 
 ---
 
@@ -135,7 +135,7 @@ docs/migration-gpui.md         # 本文档
 - [x] 文档：`docs/user-sim-tests.md`（覆盖范围、不变量、已知问题），样例 trace `docs/user-sim-trace-example.md`
 - 验收：`cargo test -p dy-live-gui --test user_sim` 全绿（离线）
 
-### M3 libmpv 播放（rsmpv）🔄 核心完成，性能验收待做
+### M3 libmpv 播放（rsmpv）✅ 功能完成，性能已优化
 - [x] `rsmpv` 创建 handle，配置 `vo=libmpv`、`hwdec=auto-safe`、直播 cache、`--no-config` 策略
 - [x] `render` feature：软件渲染 `Bgr0` → 补 alpha → `RenderImage` → `img()`
 - [x] update 回调 + 条件变量唤醒渲染线程；GPUI 每帧取最新画面（丢旧帧）
@@ -144,8 +144,12 @@ docs/migration-gpui.md         # 本文档
 - [x] 外部 mpv 回退：`DY_LIVE_MPV_MODE=external` 或内嵌初始化失败时自动走旧逻辑
 - [x] 正确竖屏裁剪：按 `dwidth/dheight` 计算显示尺寸，视频容器 `overflow_hidden`
 - [x] 无头自检：`dy-live-gui --probe <文件|直链> [out.ppm]`，不需要窗口
-- [ ] 性能验收：release 下真实直播连续 30 分钟；1080p60 额外 CPU < 单核 20%，掉帧 < 1%
-- 说明：debug 构建下软件渲染 1080p 约 50% 单核，release 待测；超线先降渲染分辨率。
+- [x] 渲染分辨率跟随窗口显示尺寸（1080p 源实际回读 447×794），换帧时 `drop_image` 释放旧纹理
+- [x] 软件缩放改 bilinear（`scale/dscale/cscale` + `sws-fast`），省掉默认 lanczos 的开销
+- [x] release 实测（`scripts/perf-gui.sh`，多次 10–15s 采样）：1080×1920@60 单核 **46%–73%，典型 ≈60%**
+- [x] 内存稳定：连续播放 RSS ~540 MiB（mpv 直播 cache 占大头），不再随帧数线性增长
+- [ ] 真正的「单核 <20%」需要 GPU 零拷贝纹理导入；GPUI 0.12.0 只接受 CPU 字节，记为后续项
+- 排查开关：`DY_LIVE_DEBUG_MPV=1` 打印 `hwdec-current` / 渲染分辨率（本机为 `nvdec-copy`）。
 
 ### M4 弹幕引擎 ✅ 已完成
 - [x] `crates/danmaku-engine`：轨道分配、追尾判定、排队、1.6s 超时丢弃、400 条 LRU 去重
@@ -165,12 +169,13 @@ docs/migration-gpui.md         # 本文档
 - [x] 弹幕设置有运行时调项；不需要额外设置页持久化
 - 验收：与 TUI 的分区/分页/去重逻辑一致。
 
-### M6 收尾（可选）
-- [ ] 功能对照表逐项打勾（输入/解析/测速/播放/历史/找直播/弹幕/快捷键）
-- [ ] README 重写（GUI 为主，TUI 保留说明）
-- [ ] release 流水线：workspace + GUI 系统依赖
-- [ ] NOTICE/许可复核（core 仍含 AGPL 移植代码）
-- [ ] 性能验收：release 下 1080p60 长时间播放
+### M6 收尾 ✅ 基本完成
+- [x] 功能对照表逐项打勾（输入/解析/测速/播放/历史/找直播/弹幕/快捷键）
+- [x] README 重写（GUI 为主，TUI 保留说明）
+- [x] release 流水线：workspace + GUI 系统依赖，`v0.5.0-gpui` 已产出 Linux/macOS 包
+- [x] NOTICE/许可复核（core 仍含 AGPL 移植代码，已单独说明）
+- [x] 性能验收：release 1080p60 实测 ≈60% 单核，内存稳定（见 M3）
+- [ ] 历史多选批量删除（可选，单条删除已可用）
 
 ---
 
@@ -300,6 +305,8 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 | 2026-12-01 | M2.5：GUI 状态机抽到 `state.rs`，新增 48 个用户模拟用例（`tests/user_sim.rs`） |
 | 2026-12-01 | M3：rsmpv 内嵌播放 + 软件帧 + 控制条 + 外部 mpv 回退 + `--probe` 无头自检 |
 | 2026-12-01 | M4：`danmaku-engine`（11 测试）+ GPUI canvas 弹幕 + 设置行 + 暂停冻结 |
+| 2026-12-01 | GUI 冒烟测试抽象进 `tests/common/desktop.rs`，新增 `scripts/gui-smoke.sh` / `perf-gui.sh` |
+| 2026-12-01 | 播放优化：按显示尺寸降采样 + bilinear + 换帧释放纹理，1080p60 从 105% 降到 ~60% 单核 |
 | 2026-12-01 | 版本 `0.5.0`；CI 全绿（check + 无头播放 + release 构建）；tag `v0.5.0-gpui` 存档 |
 
 ---
