@@ -274,6 +274,10 @@ scripts/gui-smoke.sh
 scripts/gui-smoke.sh --headless
 cargo test -p dy-live-gui --test gui_smoke -- --test-threads=1
 
+# release 性能采样（本地 1080x1920@60）
+cargo build --release -p dy-live-gui
+scripts/perf-gui.sh
+
 # 本地看参考文档
 python3 -m http.server -d refs/gpui-kit/0.12.0/html 8000
 # 然后打开 http://localhost:8000/docs/getting-started.html

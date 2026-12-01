@@ -253,7 +253,7 @@ impl DyLive {
             match effect {
                 Effect::CancelResolve => self.resolve_task = None,
                 Effect::CancelDiscover => self.discover_task = None,
-                Effect::LeavePlayer => self.leave_player(),
+                Effect::LeavePlayer => self.leave_player(window),
                 Effect::FocusRoot => window.focus(&self.focus_handle, cx),
                 Effect::FocusInput => self.input.update(cx, |input, cx| input.focus(window, cx)),
                 Effect::SetInput(text) => {
@@ -538,7 +538,11 @@ impl DyLive {
         };
 
         if let Some(frame) = frame {
-            self.player_frame = Some(frame);
+            // 换帧时把上一帧从纹理图集里删掉，否则每一帧都会留一张纹理，
+            // 1080p60 下大约每秒几十 MB。
+            if let Some(old) = self.player_frame.replace(frame) {
+                let _ = window.drop_image(old);
+            }
         }
         self.status = status;
 
@@ -563,7 +567,13 @@ impl DyLive {
             let avail_w = viewport.width.as_f32().max(120.0);
             let avail_h = (viewport.height.as_f32() - chrome_height).max(120.0);
             let scale = (avail_w / src_w).min(avail_h / src_h);
-            self.danmaku.set_viewport(src_w * scale, src_h * scale);
+            let disp_w = (src_w * scale).max(2.0);
+            let disp_h = (src_h * scale).max(2.0);
+            self.danmaku.set_viewport(disp_w, disp_h);
+            if let Some(player) = self.player.as_ref() {
+                // 让 mpv 按实际显示尺寸渲染，而不是回读整张 1080p。
+                player.set_display_size(disp_w, disp_h);
+            }
             self.drain_chat(window);
         }
         self.danmaku.advance(self.dm_clock_ms);
@@ -582,10 +592,12 @@ impl DyLive {
         }
     }
 
-    fn leave_player(&mut self) {
+    fn leave_player(&mut self, window: &mut Window) {
         self.stop_chat();
         self.player = None;
-        self.player_frame = None;
+        if let Some(frame) = self.player_frame.take() {
+            let _ = window.drop_image(frame);
+        }
         self.danmaku = Engine::new(self.danmaku_config.clone());
         self.dm_clock_ms = 0.0;
         self.dm_last_tick = None;
@@ -870,6 +882,9 @@ impl DyLive {
                         .xsmall()
                         .label("删除")
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            // 删除按钮长在整行的 on_click 里，GPUI 的 click 会冒泡到父级；
+                            // 不拦住的话删除后会继续触发行的「打开并解析」。
+                            cx.stop_propagation();
                             this.history.remove(&rid);
                             cx.notify();
                         })),
@@ -1113,6 +1128,9 @@ impl DyLive {
             (avail_w, avail_h)
         };
         self.danmaku.set_viewport(disp_w, disp_h);
+        if let Some(player) = self.player.as_ref() {
+            player.set_display_size(disp_w, disp_h);
+        }
         let visible = self.danmaku.visible();
 
         let video: AnyElement = match frame {
@@ -1337,8 +1355,8 @@ impl DyLive {
                             Button::new("player-back")
                                 .small()
                                 .label("返回清晰度")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.leave_player();
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.leave_player(window);
                                     this.screen = Screen::Quality;
                                     this.status = "选一档播放".into();
                                     cx.notify();

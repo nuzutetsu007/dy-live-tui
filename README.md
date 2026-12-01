@@ -72,6 +72,10 @@ cargo test -p dy-live-gui --test playback_probe
 # 真实窗口冒烟：自动启动 GUI、发按键、截图做像素断言
 # 需要 Wayland + niri + grim + wtype；无桌面时自动跳过
 cargo test -p dy-live-gui --test gui_smoke -- --test-threads=1
+
+# release 性能采样：本地 1080x1920@60 视频，打印 CPU / 内存
+cargo build --release -p dy-live-gui
+scripts/perf-gui.sh
 ```
 
 手动跑播放管线：

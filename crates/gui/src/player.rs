@@ -4,7 +4,7 @@
 //! - 画面用软件 render API 回读到 CPU（BGRA），再交给 GPUI 上传纹理。
 //! - 渲染线程负责 `update` / `render_software`，GPUI 线程只取最新一帧。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -98,6 +98,11 @@ pub struct Player {
     state: Arc<Mutex<PlayerState>>,
     wake: Arc<Wake>,
     stop: Arc<AtomicBool>,
+    /// 目标渲染尺寸（打包 `w << 32 | h`，0 = 按源分辨率）。
+    ///
+    /// mpv 的软件渲染是按目标像素数算的，按窗口实际显示尺寸降采样能省掉
+    /// 大量缩放/回读/上传开销；GPUI 那边再放大到视频区域。
+    target: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
     pub title: String,
     pub url: String,
@@ -156,6 +161,7 @@ impl Player {
         let sink = Arc::new(FrameSink::default());
         let wake = Arc::new(Wake::default());
         let stop = Arc::new(AtomicBool::new(false));
+        let target = Arc::new(AtomicU64::new(0));
 
         {
             let wake = Arc::clone(&wake);
@@ -181,9 +187,10 @@ impl Player {
             let state = Arc::clone(&state);
             let wake = Arc::clone(&wake);
             let stop = Arc::clone(&stop);
+            let target = Arc::clone(&target);
             std::thread::Builder::new()
                 .name("mpv-render".into())
-                .spawn(move || render_loop(mpv, render, sink, state, wake, stop))
+                .spawn(move || render_loop(mpv, render, sink, state, wake, stop, target))
                 .map_err(|err| format!("启动渲染线程失败: {err}"))?
         };
 
@@ -194,6 +201,7 @@ impl Player {
             state,
             wake,
             stop,
+            target,
             thread: Some(thread),
             title,
             url: url.clone(),
@@ -250,6 +258,20 @@ impl Player {
         }
         let buffer = RgbaImage::from_raw(frame.width as u32, frame.height as u32, frame.data)?;
         Some(Arc::new(RenderImage::new(vec![Frame::new(buffer)])))
+    }
+
+    /// 告诉播放器视频区域实际占多少像素（窗口逻辑尺寸）。
+    ///
+    /// 渲染线程会把软件渲染的分辨率压到不超过这个尺寸：窗口只显示 300px 宽时
+    /// 没必要回读 1080px，缩放、回读、纹理上传都按平方级省下来。
+    pub fn set_display_size(&self, width: f32, height: f32) {
+        if !width.is_finite() || !height.is_finite() {
+            return;
+        }
+        let w = width.round().clamp(1.0, 4096.0) as u32;
+        let h = height.round().clamp(1.0, 4096.0) as u32;
+        self.target
+            .store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
     }
 
     pub fn toggle_pause(&self) {
@@ -348,6 +370,19 @@ fn drain_events(mpv: &Mpv, state: &Mutex<PlayerState>) {
             Event::FileLoaded | Event::VideoReconfig => {
                 let width = mpv.get_property::<i64>("dwidth").unwrap_or(0) as i32;
                 let height = mpv.get_property::<i64>("dheight").unwrap_or(0) as i32;
+                // 排查解码路径用：DY_LIVE_DEBUG_MPV=1 时打印一次硬件解码状态。
+                if std::env::var_os("DY_LIVE_DEBUG_MPV").is_some() {
+                    let hwdec = mpv
+                        .get_property::<String>("hwdec-current")
+                        .unwrap_or_default();
+                    let pixel = mpv
+                        .get_property::<String>("video-params/pixelformat")
+                        .unwrap_or_default();
+                    let vo = mpv.get_property::<String>("vo").unwrap_or_default();
+                    eprintln!(
+                        "dy-live mpv: {width}x{height} vo={vo} hwdec={hwdec} pixel={pixel}"
+                    );
+                }
                 let mut st = lock(state);
                 st.file_loaded = true;
                 st.ended = false;
@@ -428,6 +463,7 @@ fn render_loop(
     state: Arc<Mutex<PlayerState>>,
     wake: Arc<Wake>,
     stop: Arc<AtomicBool>,
+    target: Arc<AtomicU64>,
 ) {
     let mut buffer: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
@@ -438,13 +474,31 @@ fn render_loop(
 
         drain_events(&mpv, &state);
 
-        let (width, height) = {
+        let (source_w, source_h) = {
             let st = lock(&state);
             (st.width, st.height)
         };
-        if width <= 0 || height <= 0 {
+        if source_w <= 0 || source_h <= 0 {
             continue;
         }
+
+        // 按 UI 报告的视频显示尺寸降采样，但绝不超过源分辨率。
+        let (width, height) = {
+            let packed = target.load(Ordering::Relaxed);
+            if packed == 0 {
+                (source_w, source_h)
+            } else {
+                let want_w = (packed >> 32) as f32;
+                let want_h = (packed & 0xffff_ffff) as f32;
+                let scale = (want_w / source_w as f32)
+                    .min(want_h / source_h as f32)
+                    .min(1.0);
+                (
+                    ((source_w as f32 * scale).round() as i32).max(2),
+                    ((source_h as f32 * scale).round() as i32).max(2),
+                )
+            }
+        };
 
         let mut ctx = lock(&render);
         if !ctx.update() {
@@ -483,5 +537,6 @@ fn render_loop(
         if let Some(reused) = sink.publish(data, width, height) {
             buffer = reused;
         }
+        ctx.report_swap();
     }
 }
