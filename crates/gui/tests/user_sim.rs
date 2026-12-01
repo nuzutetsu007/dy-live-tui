@@ -306,6 +306,7 @@ fn quality_p_reprobes_and_r_reparses() {
             .any(|e| matches!(e, Effect::Reprobe { .. })),
         "p 应该重新测速",
     );
+    sim.want_page("探测中…");
     sim.press(Action::Reload, "r 重解析");
     sim.want_screen(Screen::Loading);
     sim.want(
@@ -389,7 +390,7 @@ fn leaving_quality_stops_late_probe_results() {
     sim.want_screen(Screen::Home);
     sim.reprobe_done(vec![probe_fail(500), probe_fail(500), probe_fail(500)]);
     sim.want(
-        sim.state.cands[0].probe.code == 200,
+        !sim.state.cands[0].probe.done,
         "离开页面后迟到的探测结果不该改状态",
     );
     sim.finish();

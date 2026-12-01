@@ -374,6 +374,10 @@ impl AppState {
             return;
         }
         let urls: Vec<String> = self.cands.iter().map(|c| c.url.clone()).collect();
+        // 和 TUI 一样先把整列标回「探测中…」，逐条回填。
+        for cand in self.cands.iter_mut() {
+            cand.probe = Probe::PENDING;
+        }
         self.status = "重新测连通…".into();
         self.probe_epoch = self.probe_epoch.wrapping_add(1);
         fx.push(Effect::Reprobe {
