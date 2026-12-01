@@ -906,6 +906,8 @@ mod tests {
             title: "全新3D僵尸毁灭工程".into(),
             online: "3000+".into(),
             status: 2,
+            id_str: "7690183442860198697".into(),
+            cookie: String::new(),
         });
         (app, path)
     }

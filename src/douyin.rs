@@ -38,6 +38,10 @@ pub struct Room {
     pub title: String,
     pub online: String,
     pub status: i64,
+    /// 本场直播的内部 id（`data.data[0].id_str`），弹幕连接要用它，不是 `rid`。
+    pub id_str: String,
+    /// 解析时拿到的 `ttwid=…`，弹幕握手带上（可能为空）。
+    pub cookie: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -327,6 +331,8 @@ pub fn resolve(rid: &str) -> Result<(Room, Vec<Candidate>), String> {
         title: str_at(d, "title").unwrap_or_default(),
         online: str_at(d, "user_count_str").unwrap_or_else(|| "0".into()),
         status,
+        id_str: str_at(d, "id_str").unwrap_or_default(),
+        cookie: cookie.clone(),
     };
     if status != 2 {
         return Err(match status {
@@ -424,15 +430,6 @@ pub fn probe(url: &str) -> Probe {
         code: 0,
         ms: start.elapsed().as_millis(),
     }
-}
-
-/// 调起 mpv 播放（阻塞直到 mpv 退出）
-pub fn play_mpv(url: &str, title: &str) -> std::io::Result<std::process::ExitStatus> {
-    std::process::Command::new("mpv")
-        .arg("--ytdl=no")
-        .arg(format!("--force-media-title={title}"))
-        .arg(url)
-        .status()
 }
 
 #[cfg(test)]

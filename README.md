@@ -62,6 +62,8 @@ dy-live-tui 456497901213             # 带初始房间号，直接开始解析
 dy-live-tui https://live.douyin.com/456497901213   # 直接粘链接也行
 dy-live-tui --dry-run 456497901213   # 只解析+探测，不启动 mpv
 dy-live-tui --resolve 456497901213   # 非交互：打印房间信息 + 全部直链
+dy-live-tui --danmaku-probe 456497901213   # 只连弹幕，把聊天/礼物/在线人数打到终端
+dy-live-tui --no-danmaku 456497901213      # 播放时不显示弹幕叠加层
 ```
 
 不带参数启动时会自动填入上次观看的房间号，按一次 `Enter` 即可重看；
@@ -168,6 +170,53 @@ mpv "$(cat ~/.cache/dy-live-tui/last-url)"
 
 清空历史：`rm ~/.cache/dy-live-tui/history.tsv`。
 
+## 弹幕
+
+播放时默认在视频上挂一个弹幕叠加层（`--no-danmaku` 关闭）：
+
+- 左下角是最新 8 条聊天 / 礼物，昵称按人上色，向上滚动；
+- 左上角是并发在线人数；
+- 只处理聊天、礼物、在线人数，成员进出 / 点赞等高频消息忽略（和 PureLive 一致）。
+
+实现是纯 Rust 的抖音 web IM WebSocket：
+
+1. 用 `data.data[0].id_str`（本场的内部 room_id，不是网页房间号）算 `signature`
+   （`xBogus(md5(固定 13 个参数的 stub))`），连
+   `wss://webcast100-ws-web-{lq,hl}.douyin.com/webcast/im/push/v2/`。
+2. 连上立刻发 `hb`，之后每 10 秒一次；45 秒收不到任何帧就重连；
+   需要 ack 的帧先回 `PushFrame{logType:"ack", payload:internalExt}`。
+3. 帧是 protobuf，`payloadEncoding=gzip`（或负载以 `1f 8b` 开头）时先解压。
+4. 通过 mpv 的 `--input-ipc-server` 发 `osd-overlay`（ASS 格式）画字；
+   连接断开 overlay 会消失，所以 IPC 连接一直开到 mpv 退出。
+
+只想看弹幕、不开播放器时用 `--danmaku-probe`：
+
+```bash
+dy-live-tui --danmaku-probe 456497901213 --danmaku-seconds 30
+```
+
+```
+房间: 主播杨树 · 抖音第一文明GTA6
+room_id=7710939914103540523  user_unique_id=7477938403527409968  运行 30 秒
+
+[  0.0s] 连接 webcast100-ws-web-lq.douyin.com（第 1 次）
+[  0.6s] 已连接
+[  0.8s] 輕悄悄 靜飄飄/mg: 这雕像有点东西
+[  0.9s] 在线 5918
+```
+
+弹幕协议部分（签名、protobuf、帧解码、重连时序）移植自
+[PureLive](https://github.com/wzgrx/PureLive)（AGPL-3.0），详见 `NOTICE.md`。
+
+看不到弹幕时依次检查：
+
+1. 跑的是不是新编译的二进制——`dy-live-tui --help` 里应该有 `--danmaku-probe`；
+   用 `cargo build --release` 后，指向 `target/release` 的软链才会更新。
+2. `DY_LIVE_DEBUG=1 dy-live-tui ...`，播放时 stderr 会打印
+   `[danmaku] overlay N 字节`，同时把最近一帧 ASS 写到 `/tmp/dy-live-overlay.ass`；
+   有输出就说明弹幕在发，只是画面里没看见（检查 mpv 版本 / 是否被 `--osd-level=0` 关掉）。
+3. 房间已经下播或没有 `id_str` 时不会挂弹幕，用 `--danmaku-probe <房间号>` 单独确认。
+
 ## 原理
 
 1. `GET https://live.douyin.com/<rid>`，顺手拿 `ttwid` cookie（可选，拿不到也继续）。
@@ -181,7 +230,8 @@ mpv "$(cat ~/.cache/dy-live-tui/last-url)"
    实测约 15 Mbps；老房间没有这份数据时退回 `hls_pull_url_map`（`FULL_HD1` 即蓝光 45fps）。
 4. 按 `level` 从高到低排序（原画 → 蓝光 → 超清 → 高清 → 标清），每档 HLS 优先、FLV 兜底，按 URL 去重。
 5. 每条直链发 `Range: bytes=0-2047` 请求探测（只看状态码，不下载内容），4 路并发。
-6. 选中后暂停 TUI（退出 alternate screen）→ `mpv --ytdl=no --force-media-title=... <url>` → mpv 退出后恢复 TUI，退出码为 0 才记入历史。
+6. 选中后暂停 TUI（退出 alternate screen）→ `mpv --ytdl=no --force-media-title=... --input-ipc-server=... <url>`
+   → 弹幕线程连同一个 socket 画 overlay → mpv 退出后恢复 TUI，退出码为 0 才记入历史。
 
 签名 URL 形如：
 
@@ -197,12 +247,12 @@ http://pull-hls-e13.douyincdn.com/third/stream-<stream_id>_uhd.m3u8
 项目按测试驱动开发（TDD）：先写会失败的测试，再实现，最后跑 `cargo fmt`、
 `cargo clippy --release -- -D warnings`、`cargo test`。
 单测完全离线；需要网络的集成测试用 `cargo test -- --ignored`（见下方「测试」），
-当前为 **70 passed / 3 ignored**。
+当前为 **88 passed / 3 ignored**。
 
 ## 测试
 
 ```bash
-cargo test                  # 离线单测：房间号解析、探测状态判定、发现页解析/缓存、历史增删、TestBackend 渲染
+cargo test                  # 离线单测：房间号解析、探测状态判定、发现页解析/缓存、历史增删、TestBackend 渲染、弹幕签名/解码
 cargo test -- --ignored     # 真实网络集成测试（discover 与 douyin 的联网测试，房间需正在直播）
 ```
 

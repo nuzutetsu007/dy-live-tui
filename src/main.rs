@@ -1,8 +1,10 @@
 mod abogus;
 mod app;
+mod danmaku;
 mod discover;
 mod douyin;
 mod history;
+mod mpv;
 mod ui;
 
 use app::{App, Screen};
@@ -13,6 +15,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::{self, stdout, Stdout};
 use std::time::Duration;
+use std::time::Instant;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
 
@@ -22,11 +25,15 @@ dy-live-tui — 抖音直播间 → 直链 → mpv
 用法:
   dy-live-tui [房间号或链接]          进入 TUI（不带参数时自动填入上次房间号）
   dy-live-tui --resolve <房间号>      不启动 TUI，直接打印房间信息与直链
+  dy-live-tui --danmaku-probe <房间号> 只连弹幕，把聊天/礼物/在线人数打到终端
   dy-live-tui --dry-run ...           选完后不调 mpv，只把直链写到缓存文件
 
 参数:
   -n, --dry-run          只解析/探测，不启动 mpv（直链写到 ~/.cache/dy-live-tui/last-url）
       --resolve <rid>    非交互模式
+      --danmaku-probe <rid>  弹幕探针（默认 20 秒）
+      --danmaku-seconds <n>  探针运行秒数
+      --no-danmaku       播放时不显示弹幕叠加层
   -h, --help             帮助
   -V, --version          版本
 
@@ -127,11 +134,94 @@ fn print_resolve(rid: &str) -> io::Result<()> {
     }
 }
 
+fn print_danmaku(rid: &str, seconds: u64) -> io::Result<()> {
+    let room = match douyin::resolve(rid) {
+        Ok((room, _)) => room,
+        Err(e) => {
+            eprintln!("解析失败: {e}");
+            std::process::exit(1);
+        }
+    };
+    if room.id_str.is_empty() {
+        eprintln!("接口没有返回 id_str，拿不到弹幕房间号");
+        std::process::exit(1);
+    }
+
+    let user_id = danmaku::sign::visitor_id();
+    let args = danmaku::protocol::Args {
+        web_rid: room.rid.clone(),
+        room_id: room.id_str.clone(),
+        user_id: user_id.clone(),
+        cookie: room.cookie.clone(),
+    };
+    println!("房间: {} · {}", room.nick, room.title);
+    println!(
+        "room_id={}  user_unique_id={}  运行 {} 秒",
+        room.id_str, user_id, seconds
+    );
+    println!();
+
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(seconds);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    danmaku::ws::run(
+        &args,
+        danmaku::protocol::HANDSHAKE_UA,
+        Some(deadline),
+        &stop,
+        &mut |notice| {
+            let at = start.elapsed().as_secs_f64();
+            match notice {
+                danmaku::ws::Notice::Status(status) => {
+                    use danmaku::ws::Status;
+                    let text = match status {
+                        Status::Connecting { attempt, host } => {
+                            format!("连接 {host}（第 {attempt} 次）")
+                        }
+                        Status::Connected => "已连接".to_string(),
+                        Status::Retry {
+                            attempt,
+                            wait,
+                            reason,
+                        } => format!("{reason}；{}s 后重连（第 {attempt} 次）", wait.as_secs()),
+                        Status::GaveUp { reason } => format!("放弃: {reason}"),
+                    };
+                    eprintln!("[{at:>5.1}s] {text}");
+                }
+                danmaku::ws::Notice::Events(events) => {
+                    for event in events {
+                        let line = match event {
+                            danmaku::protocol::Event::Chat { user, text, .. } => {
+                                if user.is_empty() {
+                                    text
+                                } else {
+                                    format!("{user}: {text}")
+                                }
+                            }
+                            danmaku::protocol::Event::Gift {
+                                user, name, count, ..
+                            } => format!("礼物 {user} ×{count} {name}"),
+                            danmaku::protocol::Event::Online(value) => {
+                                format!("在线 {value}")
+                            }
+                        };
+                        println!("[{at:>5.1}s] {line}");
+                    }
+                }
+            }
+        },
+    );
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut dry_run = false;
     let mut initial: Option<String> = None;
     let mut resolve_rid: Option<String> = None;
+    let mut danmaku_rid: Option<String> = None;
+    let mut danmaku_seconds: u64 = 20;
+    let mut danmaku = true;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -145,8 +235,25 @@ fn main() -> io::Result<()> {
             }
             "-n" | "--dry-run" => dry_run = true,
             "--resolve" => resolve_rid = args.next(),
+            "--danmaku-probe" => danmaku_rid = args.next(),
+            "--no-danmaku" => danmaku = false,
+            "--danmaku-seconds" => {
+                danmaku_seconds = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(20);
+            }
             other => initial = Some(other.to_string()),
         }
+    }
+
+    if let Some(r) = danmaku_rid {
+        let rid = douyin::normalize_rid(&r).unwrap_or_else(|| {
+            eprintln!("房间号/链接不对: {r}");
+            std::process::exit(2);
+        });
+        return print_danmaku(&rid, danmaku_seconds);
     }
 
     if let Some(r) = resolve_rid {
@@ -196,8 +303,21 @@ fn main() -> io::Result<()> {
                     let _ = std::fs::write(&path, &url);
                     app.msg = format!("dry-run: 直链已写入 {}", path.display());
                 } else {
+                    let feed = if danmaku {
+                        app.room
+                            .as_ref()
+                            .filter(|r| !r.id_str.is_empty())
+                            .map(|room| danmaku::protocol::Args {
+                                web_rid: room.rid.clone(),
+                                room_id: room.id_str.clone(),
+                                user_id: danmaku::sign::visitor_id(),
+                                cookie: room.cookie.clone(),
+                            })
+                    } else {
+                        None
+                    };
                     restore(&mut term)?;
-                    let res = douyin::play_mpv(&url, &title);
+                    let res = mpv::play(&url, &title, feed);
                     term = init()?;
                     app.on_play_done(res);
                 }

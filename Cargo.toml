@@ -1,6 +1,6 @@
 [package]
 name = "dy-live-tui"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "抖音直播间直链解析 TUI —— 选清晰度、测连通、交给本地 mpv 播放"
 license = "MIT"
@@ -10,6 +10,15 @@ ratatui = "0.29"
 crossterm = "0.28"
 serde_json = "1"
 ureq = "2"
+# 弹幕：WebSocket（复用 ureq 已有的 rustls）+ gzip 帧 + 签名
+tungstenite = { version = "0.26", default-features = false, features = [
+  "handshake",
+  "rustls-tls-webpki-roots",
+] }
+flate2 = "1"
+percent-encoding = "2"
+getrandom = "0.2"
+md-5 = "0.10"
 
 [profile.release]
 opt-level = 2
