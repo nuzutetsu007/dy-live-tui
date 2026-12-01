@@ -194,6 +194,28 @@ impl Sim {
         }
     }
 
+    /// 只回解析结果，测速结果留到之后逐条注入（模拟 GUI 的异步探测）。
+    pub fn resolve_only(&mut self, room: Room, cands: Vec<Candidate>) -> u64 {
+        let id = self.pending_resolve_id();
+        let next = self.state.on_resolve(id, Ok((room, cands)));
+        self.record("后台：解析成功（等待逐条测速）", Vec::new());
+        next.map(|(epoch, _urls)| epoch)
+            .expect("解析成功应该进入测速阶段")
+    }
+
+    /// 注入一条测速结果，返回状态机是否采用。
+    pub fn probe_result(&mut self, epoch: u64, ix: usize, probe: Probe, initial: bool) -> bool {
+        let applied = self.state.on_probe(epoch, ix, probe, initial);
+        self.record(
+            format!(
+                "后台：第 {ix} 条测速结果（{}）",
+                if applied { "采用" } else { "丢弃" }
+            ),
+            Vec::new(),
+        );
+        applied
+    }
+
     pub fn resolve_err(&mut self, err: &str) {
         let id = self.pending_resolve_id();
         self.state.on_resolve(id, Err(err.to_string()));

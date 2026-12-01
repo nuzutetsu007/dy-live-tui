@@ -204,7 +204,7 @@ fn push_cand(
 
 /// 新版接口：`stream_url.live_core_sdk_data.pull_data` 里有完整档位表，
 /// 比 `hls_pull_url_map` 多出「原画（origin / _or4，60fps）」，并带中文名、分辨率、帧率。
-/// 返回的列表按 level 从高到低（原画在最前），每档 HLS 在前、FLV 在后。
+/// 返回的列表按 level 从高到低（原画在最前），每档 **FLV 在前**、HLS 在后。
 fn sdk_candidates(stream: &Value) -> Vec<Candidate> {
     let pull = &stream["live_core_sdk_data"]["pull_data"];
     let Some(qualities) = pull["options"]["qualities"].as_array() else {
@@ -260,15 +260,7 @@ fn sdk_candidates(stream: &Value) -> Vec<Candidate> {
     let mut list = Vec::new();
     for (_, name, res, fps, key) in tiers {
         let main = &data[&key]["main"];
-        push_cand(
-            &mut list,
-            &key,
-            &name,
-            &res,
-            fps,
-            Proto::Hls,
-            str_at(main, "hls"),
-        );
+        // FLV 优先：直播场景里比 HLS 起播快、延迟低。
         push_cand(
             &mut list,
             &key,
@@ -278,11 +270,20 @@ fn sdk_candidates(stream: &Value) -> Vec<Candidate> {
             Proto::Flv,
             str_at(main, "flv"),
         );
+        push_cand(
+            &mut list,
+            &key,
+            &name,
+            &res,
+            fps,
+            Proto::Hls,
+            str_at(main, "hls"),
+        );
     }
     list
 }
 
-/// 解析直播间，返回房间信息 + 候选直链（HLS 优先、按请求质量在前的顺序排列）
+/// 解析直播间，返回房间信息 + 候选直链（FLV 优先、按请求质量在前的顺序排列）
 pub fn resolve(rid: &str) -> Result<(Room, Vec<Candidate>), String> {
     // 1) 尽量拿一个 ttwid；拿不到也继续（接口通常不需要）
     let cookie = match agent(Duration::from_secs(4))
@@ -365,8 +366,9 @@ pub fn resolve(rid: &str) -> Result<(Room, Vec<Candidate>), String> {
 
         for q in &order {
             let cn = quality_cn(q);
-            push_cand(&mut cands, q, cn, "", 0, Proto::Hls, str_at(hls_map, q));
+            // FLV 延迟更低、起播更快，同一档位优先给 FLV。
             push_cand(&mut cands, q, cn, "", 0, Proto::Flv, str_at(flv_map, q));
+            push_cand(&mut cands, q, cn, "", 0, Proto::Hls, str_at(hls_map, q));
         }
         // 兜底：顶层单一 hls 地址
         push_cand(
@@ -548,12 +550,12 @@ mod tests {
         let cands = sdk_candidates(&stream);
         assert_eq!(cands.len(), 7, "4 档 × 2 协议 - 1 个空 flv");
         assert_eq!(cands[0].quality, "origin");
-        assert_eq!(cands[0].proto, Proto::Hls);
+        assert_eq!(cands[0].proto, Proto::Flv, "同一档位 FLV 优先");
         assert_eq!(cands[0].name, "原画");
         assert_eq!(cands[0].res, "1920x1080");
         assert_eq!(cands[0].fps, 59);
         assert_eq!(cands[1].quality, "origin");
-        assert_eq!(cands[1].proto, Proto::Flv);
+        assert_eq!(cands[1].proto, Proto::Hls);
         // H.265 档位要标出来
         let hd = cands.iter().find(|c| c.quality == "hd").unwrap();
         assert!(hd.name.contains("H.265"), "name = {}", hd.name);

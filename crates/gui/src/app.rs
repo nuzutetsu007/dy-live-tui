@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,7 +12,7 @@ use crate::player::Player;
 use danmaku_engine::{Config as DanmakuConfig, Engine, Item as DanmakuItem, Mode as DanmakuMode};
 use dy_live_core::danmaku as live_danmaku;
 use dy_live_core::discover;
-use dy_live_core::douyin::{self, Probe};
+use dy_live_core::douyin;
 use dy_live_core::history::{self, History};
 use dy_live_gui::state::{Action, AppState, Effect, Screen};
 use gpui_kit::base::StyledExt as _;
@@ -30,11 +30,24 @@ actions!(
         OpenDiscoverAction,
         MoveUpAction,
         MoveDownAction,
+        MoveFirstAction,
+        MoveLastAction,
+        PrevCategoryAction,
+        NextCategoryAction,
+        PrevSubAction,
+        NextSubAction,
         ConfirmAction,
         ReloadAction,
         LoadMoreAction,
         SortAction,
         PlayAction,
+        ForcePlayAction,
+        HistoryExitAction,
+        HistoryToggleMarkAction,
+        HistoryMarkAllAction,
+        HistoryDeleteAction,
+        EscapeAction,
+        FullscreenAction,
         DanmakuSettingsAction
     ]
 );
@@ -68,6 +81,8 @@ pub struct DyLive {
     dm_settings_open: bool,
 
     resolve_task: Option<Task<()>>,
+    /// 每条候选直链一个探测任务：谁先回来谁先填进列表，不再等整批。
+    probe_tasks: Vec<Task<()>>,
     discover_task: Option<Task<()>>,
     play_task: Option<Task<()>>,
 
@@ -123,38 +138,6 @@ fn chat_color(seed: &str) -> u32 {
     } else {
         PALETTE[(hash as usize / 10) % PALETTE.len()]
     }
-}
-
-/// 并发探测（最多 4 路），与 TUI 的 `probe_many` 一致。
-fn probe_all(urls: Vec<String>) -> Vec<Probe> {
-    let n = urls.len();
-    let mut out = vec![Probe::PENDING; n];
-    if n == 0 {
-        return out;
-    }
-    let next = Arc::new(AtomicUsize::new(0));
-    let collected = std::sync::Mutex::new(Vec::<(usize, Probe)>::new());
-    std::thread::scope(|s| {
-        for _ in 0..n.min(4) {
-            let next = Arc::clone(&next);
-            let urls = &urls;
-            let collected = &collected;
-            s.spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= n {
-                    break;
-                }
-                let probe = douyin::probe(&urls[i]);
-                if let Ok(mut guard) = collected.lock() {
-                    guard.push((i, probe));
-                }
-            });
-        }
-    });
-    for (i, probe) in collected.into_inner().unwrap_or_default() {
-        out[i] = probe;
-    }
-    out
 }
 
 impl DyLive {
@@ -223,6 +206,7 @@ impl DyLive {
             online: None,
             dm_settings_open: false,
             resolve_task: None,
+            probe_tasks: Vec::new(),
             discover_task: None,
             play_task: None,
             _input_sub: input_sub,
@@ -251,7 +235,10 @@ impl DyLive {
     fn run(&mut self, fx: Vec<Effect>, window: &mut Window, cx: &mut Context<Self>) {
         for effect in fx {
             match effect {
-                Effect::CancelResolve => self.resolve_task = None,
+                Effect::CancelResolve => {
+                    self.resolve_task = None;
+                    self.probe_tasks.clear();
+                }
                 Effect::CancelDiscover => self.discover_task = None,
                 Effect::LeavePlayer => self.leave_player(window),
                 Effect::FocusRoot => window.focus(&self.focus_handle, cx),
@@ -300,6 +287,7 @@ impl DyLive {
     }
 
     fn spawn_resolve(&mut self, request_id: u64, rid: String, cx: &mut Context<Self>) {
+        self.probe_tasks.clear();
         self.resolve_task = Some(cx.spawn(async move |this, cx| {
             let resolved = cx
                 .background_spawn(async move { douyin::resolve(&rid) })
@@ -314,23 +302,41 @@ impl DyLive {
                 return;
             };
 
-            let probes = cx.background_spawn(async move { probe_all(urls) }).await;
-
             _ = this.update(cx, |view, cx| {
-                view.state.on_probes(epoch, probes);
-                cx.notify();
+                view.start_probes(epoch, urls, true, cx);
             });
         }));
     }
 
-    fn spawn_probe(&mut self, epoch: u64, urls: Vec<String>, cx: &mut Context<Self>) {
-        self.resolve_task = Some(cx.spawn(async move |this, cx| {
-            let probes = cx.background_spawn(async move { probe_all(urls) }).await;
-            _ = this.update(cx, |view, cx| {
-                view.state.on_reprobed(epoch, probes);
-                cx.notify();
+    /// 每条直链单独开一个后台任务，探测完一条就更新一条。
+    ///
+    /// 之前的做法是 `probe_all` 等整批结束再一次性写回，慢线路会把整个
+    /// 清晰度页拖到 8s 超时；现在列表会边测边亮，也不阻塞 UI。
+    fn start_probes(
+        &mut self,
+        epoch: u64,
+        urls: Vec<String>,
+        initial: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.probe_tasks.clear();
+        for (ix, url) in urls.into_iter().enumerate() {
+            let task = cx.spawn(async move |this, cx| {
+                let probe = cx
+                    .background_spawn(async move { douyin::probe(&url) })
+                    .await;
+                _ = this.update(cx, |view, cx| {
+                    if view.state.on_probe(epoch, ix, probe, initial) {
+                        cx.notify();
+                    }
+                });
             });
-        }));
+            self.probe_tasks.push(task);
+        }
+    }
+
+    fn spawn_probe(&mut self, epoch: u64, urls: Vec<String>, cx: &mut Context<Self>) {
+        self.start_probes(epoch, urls, false, cx);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -367,58 +373,61 @@ impl DyLive {
         self.run(fx, window, cx);
     }
 
-    fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 把状态机动作转成副作用并执行。
+    fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let mut fx = Vec::new();
-        self.state.dispatch(Action::GoHome, &mut fx);
+        self.state.dispatch(action, &mut fx);
         self.run(fx, window, cx);
+    }
+
+    fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.act(Action::GoHome, window, cx);
     }
 
     fn open_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut fx = Vec::new();
-        self.state.dispatch(Action::OpenDiscover, &mut fx);
-        self.run(fx, window, cx);
+        self.act(Action::OpenDiscover, window, cx);
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        self.state.move_selection(delta);
-        cx.notify();
+    /// Esc：输入页没在历史导航时退出程序，其它页面回首页。
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Home && !self.hist_nav {
+            cx.quit();
+            return;
+        }
+        self.act(Action::GoHome, window, cx);
+    }
+
+    fn move_selection(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let action = if delta < 0 {
+            Action::MoveUp
+        } else {
+            Action::MoveDown
+        };
+        self.act(action, window, cx);
     }
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut fx = Vec::new();
-        self.state.dispatch(Action::Confirm, &mut fx);
-        self.run(fx, window, cx);
+        self.act(Action::Confirm, window, cx);
     }
 
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut fx = Vec::new();
-        self.state.dispatch(Action::Reload, &mut fx);
-        self.run(fx, window, cx);
+        self.act(Action::Reload, window, cx);
     }
 
     fn load_more_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut fx = Vec::new();
-        self.state.dispatch(Action::LoadMore, &mut fx);
-        self.run(fx, window, cx);
+        self.act(Action::LoadMore, window, cx);
     }
 
-    fn sort_action(&mut self, cx: &mut Context<Self>) {
-        let mut fx = Vec::new();
-        self.state.dispatch(Action::Sort, &mut fx);
-        debug_assert!(fx.is_empty(), "排序不该产生副作用");
-        cx.notify();
+    fn sort_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.act(Action::Sort, window, cx);
     }
 
     fn reprobe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut fx = Vec::new();
-        self.state.dispatch(Action::LoadMore, &mut fx);
-        self.run(fx, window, cx);
+        self.act(Action::LoadMore, window, cx);
     }
 
     fn play_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut fx = Vec::new();
-        self.state.dispatch(Action::Play, &mut fx);
-        self.run(fx, window, cx);
+        self.act(Action::Play, window, cx);
     }
 
     fn load_category(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -833,11 +842,15 @@ impl DyLive {
         let snap = self.state.page();
         let history = snap.history();
         let history_count = history.len();
+        let hist_nav = self.hist_nav;
+        let hist_sel = self.hist_sel;
+        let hist_marked = self.hist_marked.clone();
         let history_rows = history.into_iter().map(|entry| {
             let ix = entry.ix;
             let rid = entry.rid.clone();
             let rid_for_click = rid.clone();
             let rid_for_input = rid.clone();
+            let marked = hist_marked.contains(&rid);
             h_flex()
                 .id(("history", ix))
                 .items_center()
@@ -846,6 +859,9 @@ impl DyLive {
                 .py_2()
                 .rounded_md()
                 .cursor_pointer()
+                .when(hist_sel == Some(ix), |row| {
+                    row.bg(cx.theme().primary.opacity(0.16))
+                })
                 .hover(|s| s.bg(cx.theme().accent))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.input.update(cx, |state, cx| {
@@ -853,6 +869,14 @@ impl DyLive {
                     });
                     this.start_resolve(window, cx);
                 }))
+                .child(
+                    div()
+                        .w_6()
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if marked { "[x]" } else { "[ ]" }),
+                )
                 .child(div().w_24().flex_shrink_0().font_medium().truncate().child(
                     if entry.nick.is_empty() {
                         rid_for_click.clone()
@@ -935,6 +959,15 @@ impl DyLive {
                                     .child(format!("{history_count} 条")),
                             ),
                     )
+                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(
+                        if hist_nav {
+                            "历史导航：j/k 或 ↑/↓ 移动 · g/G 首尾 · x/Space 标记 · V 全选 · d 删除 · Enter 打开 · Esc 返回输入"
+                        } else if history_count == 0 {
+                            "播放成功后自动记录，↑/↓ 可进入历史导航"
+                        } else {
+                            "↑/↓ 或 j/k 进入历史导航（vim）"
+                        },
+                    ))
                     .child(
                         v_flex()
                             .id("history-list")
@@ -1074,6 +1107,7 @@ impl DyLive {
             )
             .child(
                 h_flex()
+                    .items_center()
                     .gap_2()
                     .child(
                         Button::new("play")
@@ -1081,7 +1115,7 @@ impl DyLive {
                             .label(if probing {
                                 "播放（还在测速）"
                             } else {
-                                "播放（系统 mpv）"
+                                "播放"
                             })
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.play_selected(window, cx)),
@@ -1099,6 +1133,13 @@ impl DyLive {
                         Button::new("quality-back")
                             .label("返回")
                             .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("j/k 选择 · g/G 首尾 · Enter 播放 · f 强制 · p 重测 · r 重解析 · Esc 返回"),
                     ),
             )
             .into_any_element()
@@ -1476,6 +1517,14 @@ impl DyLive {
             )
             .children(dm_settings)
             .child(
+                div()
+                    .px_4()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Space/Enter 暂停 · d 弹幕设置 · f 全屏 · r 重连 · Esc 返回"),
+            )
+            .child(
                 h_flex()
                     .id("player-quality")
                     .items_center()
@@ -1639,6 +1688,14 @@ impl DyLive {
                     ),
             )
             .child(
+                div()
+                    .px_4()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("h/l 或 ←/→ 分区 · [ ] 子分区 · j/k 选择 · g/G 首尾 · s 排序 · r 下一批 · R 刷新 · Enter 打开 · Esc 返回"),
+            )
+            .child(
                 v_flex()
                     .id("room-list")
                     .flex_1()
@@ -1682,19 +1739,83 @@ impl Render for DyLive {
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
-            .key_context(if self.screen == Screen::Home {
-                "DyLive"
-            } else {
-                "DyLive Page"
+            .key_context(match self.screen {
+                Screen::Home if self.hist_nav => "DyLive History",
+                Screen::Home => "DyLive",
+                Screen::Loading => "DyLive Page",
+                Screen::Quality => "DyLive Page Quality",
+                Screen::Discover => "DyLive Page Discover",
+                Screen::Player => "DyLive Page Player",
             })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // 历史导航模式下，非 vim 命令的普通字符回到输入框继续输入，
+                // 和 TUI 的「按别的键就退出导航」一致。
+                if !this.hist_nav {
+                    return;
+                }
+                let ks = &event.keystroke;
+                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
+                    return;
+                }
+                // 退格不是 vim 命令：退出导航、把焦点还给输入框（和 TUI 一致）。
+                if ks.key == "backspace" {
+                    this.hist_nav = false;
+                    this.hist_marked.clear();
+                    this.input.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                    return;
+                }
+                let Some(text) = ks
+                    .key_char
+                    .clone()
+                    .or_else(|| (ks.key.chars().count() == 1).then(|| ks.key.clone()))
+                else {
+                    return;
+                };
+                let mut next = this.state.input.clone();
+                next.push_str(&text);
+                this.state.set_input(next.clone());
+                this.hist_nav = false;
+                this.hist_marked.clear();
+                this.input.update(cx, |input, cx| {
+                    input.set_value(next.clone(), window, cx);
+                    input.focus(window, cx);
+                });
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &EscapeAction, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &GoHomeAction, window, cx| this.go_home(window, cx)))
             .on_action(cx.listener(|this, _: &OpenDiscoverAction, window, cx| {
                 this.open_discover(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &MoveUpAction, _, cx| this.move_selection(-1, cx)))
-            .on_action(cx.listener(|this, _: &MoveDownAction, _, cx| this.move_selection(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &MoveUpAction, window, cx| {
+                    this.move_selection(-1, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &MoveDownAction, window, cx| {
+                this.move_selection(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveFirstAction, window, cx| {
+                this.act(Action::MoveFirst, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveLastAction, window, cx| {
+                this.act(Action::MoveLast, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PrevCategoryAction, window, cx| {
+                this.act(Action::PrevCategory, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NextCategoryAction, window, cx| {
+                this.act(Action::NextCategory, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PrevSubAction, window, cx| {
+                this.act(Action::PrevSub, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NextSubAction, window, cx| {
+                this.act(Action::NextSub, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ConfirmAction, window, cx| this.confirm(window, cx)))
             .on_action(cx.listener(|this, _: &ReloadAction, window, cx| this.reload(window, cx)))
             .on_action(
@@ -1702,10 +1823,30 @@ impl Render for DyLive {
                     this.load_more_action(window, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &SortAction, _, cx| this.sort_action(cx)))
+            .on_action(cx.listener(|this, _: &SortAction, window, cx| this.sort_action(window, cx)))
             .on_action(
                 cx.listener(|this, _: &PlayAction, window, cx| this.play_selected(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ForcePlayAction, window, cx| {
+                this.act(Action::ForcePlay, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HistoryExitAction, window, cx| {
+                this.act(Action::HistoryExit, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &HistoryToggleMarkAction, window, cx| {
+                    this.act(Action::HistoryToggleMark, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &HistoryMarkAllAction, window, cx| {
+                this.act(Action::HistoryMarkAll, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HistoryDeleteAction, window, cx| {
+                this.act(Action::HistoryDelete, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &FullscreenAction, window, _cx| {
+                window.toggle_fullscreen();
+            }))
             .on_action(cx.listener(|this, _: &DanmakuSettingsAction, _, cx| {
                 if this.screen == Screen::Player {
                     this.dm_settings_open = !this.dm_settings_open;

@@ -152,6 +152,44 @@ fn resolve_ok_lands_on_quality_then_probes_fill_in() {
 }
 
 #[test]
+fn open_probes_fill_rows_one_by_one() {
+    let mut sim = Sim::new();
+    sim.type_text("456497901213");
+    sim.submit();
+    let epoch = sim.resolve_only(room(), three_cands());
+    sim.want_screen(Screen::Quality);
+    sim.want_page("status = 解析完成，正在测连通…");
+    sim.want_page(" 1  FULL_HD1 蓝光  1920x1080@30  HLS  探测中…");
+
+    // 第一条先回来：只更新这一行，其它还在探测。
+    let applied = sim.probe_result(epoch, 0, probe_ok(200, 12), true);
+    sim.want(applied, "首轮结果应该被采用");
+    sim.want_page(">0  origin 原画  1920x1080@60  FLV  可用 200  12 ms");
+    sim.want_page(" 1  FULL_HD1 蓝光  1920x1080@30  HLS  探测中…");
+    sim.want_page("status = 解析完成，正在测连通…");
+
+    // 全部回来才切到「测速完成」。
+    sim.probe_result(epoch, 1, probe_fail(403), true);
+    sim.probe_result(epoch, 2, probe_ok(206, 30), true);
+    sim.want_page("status = 测速完成，选一档播放");
+    sim.want(!sim.page().contains("探测中…"), "所有行都该有结果");
+    sim.finish();
+}
+
+#[test]
+fn stale_probe_result_is_dropped() {
+    let mut sim = Sim::new();
+    sim.type_text("456497901213");
+    sim.submit();
+    let epoch = sim.resolve_only(room(), three_cands());
+    sim.escape(); // 回首页会作废这一轮测速
+    let applied = sim.probe_result(epoch, 1, probe_ok(200, 5), true);
+    sim.want(!applied, "过期 epoch 的测速结果必须丢弃");
+    sim.want(!sim.state.cands[1].probe.done, "过期结果不该写进状态");
+    sim.finish();
+}
+
+#[test]
 fn resolve_failure_returns_home_with_error() {
     let mut sim = Sim::new();
     sim.type_text("456497901213");
@@ -212,17 +250,68 @@ fn on_quality() -> Sim {
 }
 
 #[test]
-fn quality_selection_clamps_at_edges() {
+fn quality_selection_wraps_like_tui() {
     let mut sim = on_quality();
     sim.up();
-    sim.want(sim.state.sel == 0, "第一条再按 ↑ 不该移动");
+    sim.want(sim.state.sel == 2, "第一条再按 ↑ 回绕到最后一条");
+    sim.down();
+    sim.want(sim.state.sel == 0, "最后一条再按 ↓ 回绕到第一条");
     sim.down();
     sim.want(sim.state.sel == 1, "↓ 应该到第二条");
-    sim.page();
     sim.down();
     sim.down();
-    sim.want(sim.state.sel == 2, "最后一条夹住，不回绕");
-    sim.want_page(">2  SD2 标清");
+    sim.want(sim.state.sel == 0, "三条列表转一圈回到第一条");
+    sim.want_page(">0  origin 原画");
+    sim.finish();
+}
+
+#[test]
+fn quality_g_and_shift_g_jump_to_edges() {
+    let mut sim = on_quality();
+    sim.press(Action::MoveLast, "G");
+    sim.want(sim.state.sel == 2, "G 应该跳到最后一条");
+    sim.press(Action::MoveFirst, "g");
+    sim.want(sim.state.sel == 0, "g 应该回到第一条");
+    sim.want_page(">0  origin 原画");
+    sim.finish();
+}
+
+#[test]
+fn quality_refuses_dead_link_until_force() {
+    let mut sim = on_quality();
+    sim.press(Action::MoveLast, "G"); // 第三条探测失败
+    sim.enter();
+    sim.want(
+        !sim.last_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::Play { .. })),
+        "探测失败的档位不能直接播",
+    );
+    sim.want_page("按 f 强制播放");
+    sim.press(Action::ForcePlay, "f");
+    sim.want(
+        play_quality(sim.last_effects()) == "SD2 标清",
+        "f 跳过探测强制播放",
+    );
+    sim.finish();
+}
+
+#[test]
+fn quality_p_reprobes_and_r_reparses() {
+    let mut sim = on_quality();
+    sim.press(Action::LoadMore, "p 重测");
+    sim.want(
+        sim.last_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::Reprobe { .. })),
+        "p 应该重新测速",
+    );
+    sim.press(Action::Reload, "r 重解析");
+    sim.want_screen(Screen::Loading);
+    sim.want(
+        resolve_rid(sim.last_effects()) == "456497901213",
+        "r 应该重新解析同一间房",
+    );
     sim.finish();
 }
 
@@ -248,16 +337,16 @@ fn quality_enter_emits_play_and_player_screen() {
 }
 
 #[test]
-fn p_only_plays_on_quality_page() {
+fn p_only_reprobes_on_quality_page() {
     let mut sim = on_quality();
     sim.escape();
     sim.want_screen(Screen::Home);
-    sim.p();
+    sim.press(Action::LoadMore, "p 重测");
     sim.want(
         !sim.last_effects()
             .iter()
-            .any(|e| matches!(e, Effect::Play { .. })),
-        "首页按 p 不该偷偷播放上一轮的候选",
+            .any(|e| matches!(e, Effect::Reprobe { .. })),
+        "首页按 p 不该偷偷重测上一轮的候选",
     );
     sim.want_screen(Screen::Home);
     sim.finish();
@@ -448,6 +537,32 @@ fn discover_selection_clamps() {
 }
 
 #[test]
+fn discover_vim_keys_switch_partition_and_sub() {
+    let mut sim = Sim::new();
+    sim.tab();
+    sim.page_ok(page(two_rooms(), 15, false));
+
+    sim.press(Action::MoveLast, "G");
+    sim.want(sim.state.disc.cursor == Some(1), "G 跳到最后一个房间");
+    sim.press(Action::MoveFirst, "g");
+    sim.want(sim.state.disc.cursor == Some(0), "g 回到第一个房间");
+
+    sim.press(Action::NextCategory, "l");
+    sim.want(sim.state.disc.sel == 1, "l 切到下一个分区");
+    sim.press(Action::PrevCategory, "h");
+    sim.want(sim.state.disc.sel == 0, "h 回到上一个分区");
+    sim.press(Action::PrevCategory, "h");
+    sim.want(sim.state.disc.sel == 0, "第一个分区再按 h 不动");
+
+    sim.click_category(2); // 游戏分区才有子分区
+    sim.press(Action::NextSub, "]");
+    sim.want(sim.state.disc.sub == 1, "] 切到下一个子分区");
+    sim.press(Action::PrevSub, "[");
+    sim.want(sim.state.disc.sub == 0, "[ 回到综合");
+    sim.finish();
+}
+
+#[test]
 fn sort_keeps_cursor_on_the_same_room() {
     let mut sim = Sim::new();
     sim.tab();
@@ -626,6 +741,113 @@ fn refresh_clears_previous_rooms() {
 }
 
 // ---------------------------------------------------------------- 历史
+
+#[test]
+fn home_down_enters_history_nav_and_selects_latest() {
+    let mut sim = Sim::with_history(&[("333", "主播C", "标题C"), ("222", "主播B", "标题B")]);
+    sim.down();
+    sim.want(sim.state.hist_nav, "↓ 应该进入历史导航");
+    sim.want(sim.state.hist_sel == Some(0), "第一次落在最新一条");
+    sim.want(sim.state.input == "222", "选中即填入房间号");
+    sim.want(
+        sim.last_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::SetInput(text) if text == "222")),
+        "导航选中要同步给输入框",
+    );
+    sim.want(
+        sim.last_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::FocusRoot)),
+        "导航时焦点要交给根视图，否则 j/k 会被输入框吃掉",
+    );
+
+    sim.down();
+    sim.want(sim.state.hist_sel == Some(1), "继续 ↓ 到第二条");
+    sim.up();
+    sim.want(sim.state.hist_sel == Some(0), "↑ 回到第一条");
+    sim.want(sim.state.input == "222", "输入框跟着选中项走");
+    sim.finish();
+}
+
+#[test]
+fn history_vim_keys_jump_mark_and_delete_all() {
+    let mut sim = Sim::with_history(&[
+        ("333", "主播C", "标题C"),
+        ("222", "主播B", "标题B"),
+        ("111", "主播A", "标题A"),
+    ]);
+    sim.down();
+    sim.press(Action::MoveLast, "G");
+    sim.want(sim.state.hist_sel == Some(2), "G 跳到最旧一条");
+    sim.press(Action::MoveFirst, "g");
+    sim.want(sim.state.hist_sel == Some(0), "g 回到最新一条");
+
+    sim.press(Action::HistoryToggleMark, "x");
+    sim.want(sim.state.hist_marked.contains("111"), "x 标记当前行");
+    sim.press(Action::HistoryToggleMark, "x");
+    sim.want(sim.state.hist_marked.is_empty(), "再按 x 取消标记");
+
+    sim.press(Action::HistoryMarkAll, "V");
+    sim.want(sim.state.hist_marked.len() == 3, "V 全选");
+    sim.press(Action::HistoryDelete, "d");
+    sim.want(sim.state.size_of_history() == 0, "d 删掉所有标记行");
+    sim.want(!sim.state.hist_nav, "删空后自动退出导航");
+    sim.want(
+        sim.last_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::FocusInput)),
+        "删空后焦点回输入框",
+    );
+    sim.finish();
+}
+
+#[test]
+fn history_delete_current_row_keeps_input_valid() {
+    let mut sim = Sim::with_history(&[("333", "主播C", "标题C"), ("222", "主播B", "标题B")]);
+    sim.down();
+    sim.press(Action::HistoryDelete, "d");
+    sim.want(sim.state.size_of_history() == 1, "没标记就删当前行");
+    sim.want(sim.state.input == "333", "输入框换成删除后同位置的房间号");
+    sim.want(sim.state.hist_sel == Some(0), "光标停在留下的那行");
+    sim.want(sim.state.hist_nav, "还有记录就继续导航");
+    sim.want(
+        sim.last_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::SetInput(text) if text == "333")),
+        "替换输入框要走 SetInput",
+    );
+    sim.finish();
+}
+
+#[test]
+fn history_enter_opens_selected_room() {
+    let mut sim = Sim::with_history(&[("333", "主播C", "标题C"), ("222", "主播B", "标题B")]);
+    sim.down();
+    sim.enter();
+    sim.want_screen(Screen::Loading);
+    sim.want(
+        resolve_rid(sim.last_effects()) == "222",
+        "回车打开选中的历史",
+    );
+    sim.want(!sim.state.hist_nav, "打开后退出导航");
+    sim.finish();
+}
+
+#[test]
+fn history_escape_returns_to_input() {
+    let mut sim = Sim::with_history(&[("333", "主播C", "标题C")]);
+    sim.down();
+    sim.press(Action::HistoryExit, "Esc");
+    sim.want(!sim.state.hist_nav, "Esc 退出历史导航");
+    sim.want(
+        sim.last_effects()
+            .iter()
+            .any(|e| matches!(e, Effect::FocusInput)),
+        "退出导航后焦点回输入框",
+    );
+    sim.finish();
+}
 
 #[test]
 fn history_rows_and_delete_button() {

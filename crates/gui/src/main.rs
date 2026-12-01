@@ -37,17 +37,55 @@ fn main() {
             // 默认暗色模式。
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
 
+            // 键位尽量对齐 TUI：j/k 选择、g/G 首尾、h/l 切分区、[ ] 子分区、
+            // x/Space 标记、d 删除、r 下一批、Shift-R 重来。
             cx.bind_keys([
-                KeyBinding::new("tab", app::OpenDiscoverAction, None),
-                KeyBinding::new("escape", app::GoHomeAction, None),
+                // 全局：方向键和 Esc 在所有页面都可用。
+                KeyBinding::new("escape", app::EscapeAction, None),
                 KeyBinding::new("up", app::MoveUpAction, None),
                 KeyBinding::new("down", app::MoveDownAction, None),
-                KeyBinding::new("enter", app::ConfirmAction, Some("Page")),
-                KeyBinding::new("r", app::LoadMoreAction, Some("Page")),
-                KeyBinding::new("shift-r", app::ReloadAction, Some("Page")),
-                KeyBinding::new("s", app::SortAction, Some("Page")),
-                KeyBinding::new("p", app::PlayAction, Some("Page")),
-                KeyBinding::new("d", app::DanmakuSettingsAction, Some("Page")),
+                // 输入页：Tab 去「找直播」。
+                KeyBinding::new("tab", app::OpenDiscoverAction, Some("DyLive")),
+                // 历史导航（vim）：只在导航模式下生效，避免抢输入框的字符。
+                KeyBinding::new("enter", app::ConfirmAction, Some("History")),
+                KeyBinding::new("j", app::MoveDownAction, Some("History")),
+                KeyBinding::new("k", app::MoveUpAction, Some("History")),
+                KeyBinding::new("g", app::MoveFirstAction, Some("History")),
+                KeyBinding::new("shift-g", app::MoveLastAction, Some("History")),
+                KeyBinding::new("x", app::HistoryToggleMarkAction, Some("History")),
+                KeyBinding::new("space", app::HistoryToggleMarkAction, Some("History")),
+                KeyBinding::new("shift-v", app::HistoryMarkAllAction, Some("History")),
+                KeyBinding::new("ctrl-a", app::HistoryMarkAllAction, Some("History")),
+                KeyBinding::new("d", app::HistoryDeleteAction, Some("History")),
+                KeyBinding::new("delete", app::HistoryDeleteAction, Some("History")),
+                // 列表页（清晰度 / 找直播 / 播放）。
+                KeyBinding::new("j", app::MoveDownAction, Some("Page")),
+                KeyBinding::new("k", app::MoveUpAction, Some("Page")),
+                KeyBinding::new("g", app::MoveFirstAction, Some("Page")),
+                KeyBinding::new("shift-g", app::MoveLastAction, Some("Page")),
+                // 清晰度：Enter 播放、f 强制、p 重测、r 重解析。
+                KeyBinding::new("enter", app::ConfirmAction, Some("Quality")),
+                KeyBinding::new("f", app::ForcePlayAction, Some("Quality")),
+                KeyBinding::new("p", app::LoadMoreAction, Some("Quality")),
+                KeyBinding::new("r", app::ReloadAction, Some("Quality")),
+                KeyBinding::new("shift-r", app::ReloadAction, Some("Quality")),
+                // 找直播：h/l 切分区、[ ] 子分区、s 排序、r 下一批、R 刷新。
+                KeyBinding::new("enter", app::ConfirmAction, Some("Discover")),
+                KeyBinding::new("h", app::PrevCategoryAction, Some("Discover")),
+                KeyBinding::new("left", app::PrevCategoryAction, Some("Discover")),
+                KeyBinding::new("l", app::NextCategoryAction, Some("Discover")),
+                KeyBinding::new("right", app::NextCategoryAction, Some("Discover")),
+                KeyBinding::new("[", app::PrevSubAction, Some("Discover")),
+                KeyBinding::new("]", app::NextSubAction, Some("Discover")),
+                KeyBinding::new("s", app::SortAction, Some("Discover")),
+                KeyBinding::new("r", app::LoadMoreAction, Some("Discover")),
+                KeyBinding::new("shift-r", app::ReloadAction, Some("Discover")),
+                // 播放页：Space/Enter 暂停、d 弹幕设置、f 全屏、r 重连。
+                KeyBinding::new("space", app::ConfirmAction, Some("Player")),
+                KeyBinding::new("enter", app::ConfirmAction, Some("Player")),
+                KeyBinding::new("d", app::DanmakuSettingsAction, Some("Player")),
+                KeyBinding::new("f", app::FullscreenAction, Some("Player")),
+                KeyBinding::new("r", app::ReloadAction, Some("Player")),
             ]);
 
             gpui_kit::open_window(

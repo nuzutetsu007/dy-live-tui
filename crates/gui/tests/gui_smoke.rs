@@ -136,6 +136,86 @@ fn pause_freezes_video_and_resume_continues() {
     .unwrap_or_else(|e| panic!("{e}"));
 }
 
+/// vim 历史导航的键位真的接上了：↓ 进入、x 标记、d 删除。
+/// 用隔离的 `XDG_CACHE_HOME`，不碰用户真实历史。
+#[test]
+fn vim_history_keys_drive_the_real_window() {
+    let dir = std::env::temp_dir().join(format!("dy-live-gui-hist-{}", std::process::id()));
+    let cache = dir.join("dy-live-tui");
+    if let Err(err) = std::fs::create_dir_all(&cache) {
+        eprintln!("跳过：创建临时缓存失败：{err}");
+        return;
+    }
+    if let Err(err) = std::fs::write(
+        cache.join("history.tsv"),
+        "111\t主播A\t标题A\n222\t主播B\t标题B\n333\t主播C\t标题C\n",
+    ) {
+        eprintln!("跳过：写入临时历史失败：{err}");
+        return;
+    }
+    let cache_root = dir.to_string_lossy().into_owned();
+
+    with_app(&[("XDG_CACHE_HOME", &cache_root)], |app| {
+        let base = app.screenshot().expect("截图失败");
+
+        // ↓ 进入历史导航：光标 + 提示行都会变。
+        app.key("Down");
+        app.wait_ms(400);
+        let nav = app.screenshot().expect("截图失败");
+        let nav_diff = nav
+            .region_pct(0.0, 20.0, 100.0, 45.0)
+            .mean_abs_diff(&base.region_pct(0.0, 20.0, 100.0, 45.0));
+        common::desktop::assert_with_shot(
+            app,
+            nav_diff > 0.02,
+            &format!("按 ↓ 后历史区域没变化（diff={nav_diff:.4}），导航可能没接上"),
+        );
+
+        // j 在导航模式里移动到下一条（输入框内容也跟着变）。
+        app.key("j");
+        app.wait_ms(350);
+        let moved = app.screenshot().expect("截图失败");
+        let moved_diff = moved
+            .region_pct(0.0, 20.0, 100.0, 45.0)
+            .mean_abs_diff(&nav.region_pct(0.0, 20.0, 100.0, 45.0));
+        common::desktop::assert_with_shot(
+            app,
+            moved_diff > 0.01,
+            &format!("按 j 后选中行没移动（diff={moved_diff:.4}）"),
+        );
+
+        // x 标记当前行（出现 [x]）。
+        app.key("x");
+        app.wait_ms(300);
+        let marked = app.screenshot().expect("截图失败");
+        let mark_diff = marked
+            .region_pct(0.0, 20.0, 100.0, 45.0)
+            .mean_abs_diff(&moved.region_pct(0.0, 20.0, 100.0, 45.0));
+        common::desktop::assert_with_shot(
+            app,
+            mark_diff > 0.001,
+            &format!("按 x 后没有出现标记（diff={mark_diff:.4}）"),
+        );
+
+        // d 删除标记行：列表整体上移。
+        app.key("d");
+        app.wait_ms(400);
+        let deleted = app.screenshot().expect("截图失败");
+        let del_diff = deleted
+            .region_pct(0.0, 20.0, 100.0, 45.0)
+            .mean_abs_diff(&marked.region_pct(0.0, 20.0, 100.0, 45.0));
+        common::desktop::assert_with_shot(
+            app,
+            del_diff > 0.02,
+            &format!("按 d 后历史列表没删除（diff={del_diff:.4}）"),
+        );
+        assert!(app.is_alive(), "历史导航后进程退出了");
+    })
+    .unwrap_or_else(|e| panic!("{e}"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `d` 打开弹幕设置行 → 布局变化；`Esc` 回首页 → 视频消失。
 #[test]
 fn danmaku_panel_toggles_and_escape_leaves_player() {

@@ -42,11 +42,34 @@ pub enum Action {
     OpenDiscover,
     MoveUp,
     MoveDown,
+    /// `g`：跳到列表第一条
+    MoveFirst,
+    /// `G`：跳到列表最后一条
+    MoveLast,
+    /// `h` / ←：上一个分区
+    PrevCategory,
+    /// `l` / →：下一个分区
+    NextCategory,
+    /// `[`：上一个游戏子分区
+    PrevSub,
+    /// `]`：下一个游戏子分区
+    NextSub,
     Confirm,
     Reload,
     LoadMore,
     Sort,
+    /// `Enter`：播放当前档位（探测失败会拒绝）
     Play,
+    /// `f`：跳过探测结果强制播放
+    ForcePlay,
+    /// Esc：退出历史导航，回到输入框
+    HistoryExit,
+    /// `x` / Space：标记或取消标记当前历史
+    HistoryToggleMark,
+    /// `V` / Ctrl-A：全选历史
+    HistoryMarkAll,
+    /// `d` / Delete：删除标记行（没标记就删当前行）
+    HistoryDelete,
 }
 
 /// 状态机要求视图层执行的副作用。
@@ -123,6 +146,12 @@ pub struct AppState {
     /// 输入框内容的影子副本：纯逻辑层判断「解析什么」时不必碰 GPUI
     pub input: String,
     pub history: History,
+    /// 输入页是否处于历史导航（vim）模式
+    pub hist_nav: bool,
+    /// 历史导航光标
+    pub hist_sel: Option<usize>,
+    /// 历史导航里标记待删除的房间号
+    pub hist_marked: HashSet<String>,
     pub room: Option<Room>,
     pub cands: Vec<Candidate>,
     pub sel: usize,
@@ -141,6 +170,9 @@ impl AppState {
             screen: Screen::Home,
             input: String::new(),
             history,
+            hist_nav: false,
+            hist_sel: None,
+            hist_marked: HashSet::new(),
             room: None,
             cands: Vec::new(),
             sel: 0,
@@ -161,6 +193,8 @@ impl AppState {
         fx.push(Effect::LeavePlayer);
         fx.push(Effect::FocusRoot);
         self.cancel_discover(fx);
+        self.hist_nav = false;
+        self.hist_marked.clear();
         let Some(rid) = douyin::normalize_rid(&self.input) else {
             self.error = Some(
                 "房间号或链接不对（例：456497901213 或 https://live.douyin.com/456497901213）"
@@ -188,17 +222,32 @@ impl AppState {
         match action {
             Action::GoHome => self.go_home(fx),
             Action::OpenDiscover => self.open_discover(fx),
-            Action::MoveUp => self.move_selection(-1),
-            Action::MoveDown => self.move_selection(1),
+            Action::MoveUp => self.move_step(-1, fx),
+            Action::MoveDown => self.move_step(1, fx),
+            Action::MoveFirst => self.jump_selection(true, fx),
+            Action::MoveLast => self.jump_selection(false, fx),
+            Action::PrevCategory => self.category_step(-1, fx),
+            Action::NextCategory => self.category_step(1, fx),
+            Action::PrevSub => self.sub_step(-1, fx),
+            Action::NextSub => self.sub_step(1, fx),
             Action::Confirm => self.confirm(fx),
             Action::Reload => self.reload(fx),
             Action::LoadMore => self.load_more_action(fx),
             Action::Sort => self.sort_action(),
             Action::Play => {
                 if self.screen == Screen::Quality {
-                    self.play_selected(fx);
+                    self.play_selected(false, fx);
                 }
             }
+            Action::ForcePlay => {
+                if self.screen == Screen::Quality {
+                    self.play_selected(true, fx);
+                }
+            }
+            Action::HistoryExit => self.history_exit(fx),
+            Action::HistoryToggleMark => self.toggle_hist_mark(),
+            Action::HistoryMarkAll => self.mark_all_history(),
+            Action::HistoryDelete => self.delete_marked_history(fx),
         }
     }
 
@@ -220,6 +269,8 @@ impl AppState {
         fx.push(Effect::LeavePlayer);
         self.cancel_resolve(fx);
         self.cancel_discover(fx);
+        self.hist_nav = false;
+        self.hist_marked.clear();
         self.screen = Screen::Home;
         self.error = None;
         fx.push(Effect::FocusInput);
@@ -228,6 +279,8 @@ impl AppState {
     fn open_discover(&mut self, fx: &mut Vec<Effect>) {
         fx.push(Effect::LeavePlayer);
         self.cancel_resolve(fx);
+        self.hist_nav = false;
+        self.hist_marked.clear();
         self.error = None;
         self.screen = Screen::Discover;
         let (key, ..) = self.current_partition();
@@ -268,7 +321,29 @@ impl AppState {
         }
     }
 
-    /// 解析后的首轮测速结果。
+    /// 单条测速结果（GUI 是逐条异步回包的，谁先到谁先显示）。
+    ///
+    /// `initial` 区分首轮解析和手动重测：两者完成后的提示文案不同。
+    /// 返回 `false` 表示这条结果已经过期（重新解析 / 切页面），调用方忽略即可。
+    pub fn on_probe(&mut self, epoch: u64, ix: usize, probe: Probe, initial: bool) -> bool {
+        if epoch != self.probe_epoch {
+            return false;
+        }
+        let Some(cand) = self.cands.get_mut(ix) else {
+            return false;
+        };
+        cand.probe = probe;
+        if self.screen == Screen::Quality && self.cands.iter().all(|c| c.probe.done) {
+            self.status = if initial {
+                "测速完成，选一档播放".into()
+            } else {
+                "测速完成".into()
+            };
+        }
+        true
+    }
+
+    /// 解析后的首轮测速结果（批量注入，测试和无头场景用）。
     pub fn on_probes(&mut self, epoch: u64, probes: Vec<Probe>) {
         if epoch != self.probe_epoch {
             return;
@@ -388,6 +463,31 @@ impl AppState {
         }
         self.disc.sub = sub;
         self.load_current(fx);
+    }
+
+    /// `[` / `]`：在游戏分区里前后切子分区（没有游戏分区时忽略）。
+    fn sub_step(&mut self, delta: isize, fx: &mut Vec<Effect>) {
+        if self.screen != Screen::Discover {
+            return;
+        }
+        if discover::CATEGORIES[self.disc.sel].key != "4_103" {
+            return;
+        }
+        let max = discover::GAME_SUBS.len() as isize;
+        let next = (self.disc.sub as isize + delta).clamp(0, max) as usize;
+        self.change_sub(next, fx);
+    }
+
+    /// `h` / `l`：切一级分区，到头就停（和 TUI 一样，不回绕）。
+    fn category_step(&mut self, delta: isize, fx: &mut Vec<Effect>) {
+        if self.screen != Screen::Discover {
+            return;
+        }
+        let max = discover::CATEGORIES.len() as isize - 1;
+        let next = (self.disc.sel as isize + delta).clamp(0, max) as usize;
+        if next != self.disc.sel {
+            self.load_category(next, fx);
+        }
     }
 
     pub fn toggle_sort(&mut self) {
@@ -524,11 +624,21 @@ impl AppState {
 
     // ---------------------------------------------------------------- 选择 / 动作
 
+    /// ↑/↓ 或 j/k：输入页用来进出历史导航，其它页面移动光标。
+    fn move_step(&mut self, delta: isize, fx: &mut Vec<Effect>) {
+        if self.screen == Screen::Home {
+            self.history_step(delta < 0, fx);
+        } else {
+            self.move_selection(delta);
+        }
+    }
+
     pub fn move_selection(&mut self, delta: isize) {
         match self.screen {
+            // 和 TUI 一样首尾相接。
             Screen::Quality if !self.cands.is_empty() => {
-                let max = self.cands.len() as isize - 1;
-                self.sel = (self.sel as isize + delta).clamp(0, max) as usize;
+                let n = self.cands.len() as isize;
+                self.sel = (self.sel as isize + delta).rem_euclid(n) as usize;
             }
             Screen::Discover if !self.disc.rooms.is_empty() => {
                 let max = self.disc.rooms.len() as isize - 1;
@@ -539,9 +649,27 @@ impl AppState {
         }
     }
 
+    /// `g` / `G`：列表首尾（输入页则跳到历史首尾）。
+    fn jump_selection(&mut self, first: bool, fx: &mut Vec<Effect>) {
+        if self.screen == Screen::Home {
+            self.history_jump(first, fx);
+            return;
+        }
+        match self.screen {
+            Screen::Quality if !self.cands.is_empty() => {
+                self.sel = if first { 0 } else { self.cands.len() - 1 };
+            }
+            Screen::Discover if !self.disc.rooms.is_empty() => {
+                self.disc.cursor = Some(if first { 0 } else { self.disc.rooms.len() - 1 });
+            }
+            _ => {}
+        }
+    }
+
     fn confirm(&mut self, fx: &mut Vec<Effect>) {
         match self.screen {
-            Screen::Quality => self.play_selected(fx),
+            Screen::Home if self.hist_nav => self.history_open(fx),
+            Screen::Quality => self.play_selected(false, fx),
             Screen::Discover => {
                 let Some(room) = self.disc.cursor.and_then(|ix| self.disc.rooms.get(ix)) else {
                     return;
@@ -556,10 +684,22 @@ impl AppState {
         }
     }
 
-    fn play_selected(&mut self, fx: &mut Vec<Effect>) {
+    fn play_selected(&mut self, force: bool, fx: &mut Vec<Effect>) {
         let Some(cand) = self.cands.get(self.sel) else {
             return;
         };
+        if !cand.probe.done {
+            self.status = "还在探测，稍等一下…".into();
+            return;
+        }
+        if !cand.probe.ok() && !force {
+            self.status = format!(
+                "{} 探测不通（HTTP {}）；按 f 强制播放，或换一条",
+                cand.label(),
+                cand.probe.code
+            );
+            return;
+        }
         let Some(room) = self.room.clone() else {
             return;
         };
@@ -575,6 +715,168 @@ impl AppState {
             room_title: room.title,
             quality,
         });
+    }
+
+    // ---------------------------------------------------------------- 历史导航（vim）
+
+    /// 输入页 ↑/↓ / j/k：第一次只进入导航，之后逐条移动。
+    fn history_step(&mut self, up: bool, fx: &mut Vec<Effect>) {
+        if self.history.entries().is_empty() {
+            return;
+        }
+        if !self.hist_nav {
+            self.hist_nav = true;
+            fx.push(Effect::FocusRoot);
+            if self.hist_sel.is_none() {
+                self.pick_history(up, fx);
+            }
+        } else {
+            self.pick_history(up, fx);
+        }
+    }
+
+    fn pick_history(&mut self, up: bool, fx: &mut Vec<Effect>) {
+        let n = self.history.entries().len();
+        if n == 0 {
+            self.hist_sel = None;
+            return;
+        }
+        let idx = match self.hist_sel {
+            None => 0,
+            Some(0) if up => 0,
+            Some(i) if up => i - 1,
+            Some(i) => (i + 1).min(n - 1),
+        };
+        self.select_history(idx, fx);
+    }
+
+    fn select_history(&mut self, idx: usize, fx: &mut Vec<Effect>) {
+        let Some(entry) = self.history.entries().get(idx) else {
+            return;
+        };
+        self.hist_sel = Some(idx);
+        self.input = entry.rid.clone();
+        self.error = None;
+        fx.push(Effect::SetInput(self.input.clone()));
+    }
+
+    /// `g` / `G`：历史首尾。
+    fn history_jump(&mut self, first: bool, fx: &mut Vec<Effect>) {
+        let n = self.history.entries().len();
+        if n == 0 {
+            return;
+        }
+        self.hist_nav = true;
+        self.select_history(if first { 0 } else { n - 1 }, fx);
+        fx.push(Effect::FocusRoot);
+    }
+
+    fn history_exit(&mut self, fx: &mut Vec<Effect>) {
+        if !self.hist_nav {
+            return;
+        }
+        self.hist_nav = false;
+        self.hist_marked.clear();
+        fx.push(Effect::FocusInput);
+    }
+
+    /// `Enter`：打开光标所在的历史。
+    fn history_open(&mut self, fx: &mut Vec<Effect>) {
+        if let Some(entry) = self.hist_sel.and_then(|ix| self.history.entries().get(ix)) {
+            self.input = entry.rid.clone();
+            fx.push(Effect::SetInput(self.input.clone()));
+        }
+        self.hist_nav = false;
+        self.hist_marked.clear();
+        self.begin_resolve(fx);
+    }
+
+    /// `x` / Space：标记或取消标记当前行（不改输入框）。
+    fn toggle_hist_mark(&mut self) {
+        if !self.hist_nav || self.history.entries().is_empty() {
+            return;
+        }
+        let idx = self
+            .hist_sel
+            .unwrap_or(0)
+            .min(self.history.entries().len() - 1);
+        self.hist_sel = Some(idx);
+        if let Some(entry) = self.history.entries().get(idx) {
+            let rid = entry.rid.clone();
+            if !self.hist_marked.remove(&rid) {
+                self.hist_marked.insert(rid);
+            }
+        }
+    }
+
+    /// `V` / Ctrl-A：全选 / 取消全选。
+    fn mark_all_history(&mut self) {
+        if !self.hist_nav {
+            return;
+        }
+        if self.hist_marked.len() == self.history.entries().len() {
+            self.hist_marked.clear();
+        } else {
+            self.hist_marked = self
+                .history
+                .entries()
+                .iter()
+                .map(|entry| entry.rid.clone())
+                .collect();
+        }
+    }
+
+    /// `d` / Delete：删掉标记的行；没标记就删当前行。
+    fn delete_marked_history(&mut self, fx: &mut Vec<Effect>) {
+        if !self.hist_nav {
+            return;
+        }
+        let targets: HashSet<String> = if !self.hist_marked.is_empty() {
+            self.hist_marked.clone()
+        } else if let Some(entry) = self.hist_sel.and_then(|ix| self.history.entries().get(ix)) {
+            [entry.rid.clone()].into_iter().collect()
+        } else {
+            return;
+        };
+
+        let removed = if targets.len() == 1 {
+            let rid = targets
+                .iter()
+                .next()
+                .map(String::as_str)
+                .unwrap_or_default();
+            usize::from(self.history.remove(rid))
+        } else {
+            self.history.remove_many(&targets)
+        };
+        self.hist_marked.clear();
+        if removed == 0 {
+            return;
+        }
+
+        // 输入框里正显示被删掉的房间号：换成删除后同一位置的那条。
+        let input_replaced = targets.contains(&self.input);
+        self.hist_sel = if self.history.is_empty() {
+            self.hist_nav = false;
+            None
+        } else {
+            Some(
+                self.hist_sel
+                    .unwrap_or(0)
+                    .min(self.history.entries().len() - 1),
+            )
+        };
+        if input_replaced {
+            self.input = self
+                .hist_sel
+                .and_then(|ix| self.history.entries().get(ix))
+                .map(|entry| entry.rid.clone())
+                .unwrap_or_default();
+            fx.push(Effect::SetInput(self.input.clone()));
+        }
+        if !self.hist_nav {
+            fx.push(Effect::FocusInput);
+        }
     }
 
     fn reload(&mut self, fx: &mut Vec<Effect>) {

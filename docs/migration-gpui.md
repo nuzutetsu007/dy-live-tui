@@ -145,6 +145,8 @@ docs/migration-gpui.md         # 本文档
 - [x] 正确竖屏裁剪：按 `dwidth/dheight` 计算显示尺寸，视频容器 `overflow_hidden`
 - [x] 无头自检：`dy-live-gui --probe <文件|直链> [out.ppm]`，不需要窗口
 - [x] 渲染分辨率跟随窗口显示尺寸（1080p 源实际回读 447×794），换帧时 `drop_image` 释放旧纹理
+- [x] 候选线路按档位内 **FLV 优先**（起播快、延迟低），HLS 兜底
+- [x] 测速改为逐条异步：每条直链一个后台任务，结果回来一条更新一行，不再等整批 8s 超时
 - [x] 软件缩放改 bilinear（`scale/dscale/cscale` + `sws-fast`），省掉默认 lanczos 的开销
 - [x] release 实测（`scripts/perf-gui.sh`，多次 10–15s 采样）：1080×1920@60 单核 **46%–73%，典型 ≈60%**
 - [x] 内存稳定：连续播放 RSS ~540 MiB（mpv 直播 cache 占大头），不再随帧数线性增长
@@ -175,7 +177,8 @@ docs/migration-gpui.md         # 本文档
 - [x] release 流水线：workspace + GUI 系统依赖，`v0.5.0-gpui` 已产出 Linux/macOS 包
 - [x] NOTICE/许可复核（core 仍含 AGPL 移植代码，已单独说明）
 - [x] 性能验收：release 1080p60 实测 ≈60% 单核，内存稳定（见 M3）
-- [ ] 历史多选批量删除（可选，单条删除已可用）
+- [x] 键盘控制对齐 TUI：j/k、g/G、h/l、`[`/`]`、x/Space、V、d/Del、f/p/r
+- [x] 历史多选批量删除（x 标记、V 全选、d 删除，keymap 按页面拆 context）
 
 ---
 
@@ -308,6 +311,8 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 | 2026-12-01 | GUI 冒烟测试抽象进 `tests/common/desktop.rs`，新增 `scripts/gui-smoke.sh` / `perf-gui.sh` |
 | 2026-12-01 | 播放优化：按显示尺寸降采样 + bilinear + 换帧释放纹理，1080p60 从 105% 降到 ~60% 单核 |
 | 2026-12-01 | 版本 `0.5.0`；CI 全绿（check + 无头播放 + release 构建）；tag `v0.5.0-gpui` 存档 |
+| 2026-12-01 | 键盘控制对齐 TUI（vim）：历史导航 j/k/g/G/x/Space/V/d，找直播 h/l/`[`/`]`，清晰度 g/G/f/p/r，播放 Space/f |
+| 2026-12-01 | 线路探测改逐条异步回填；同档位 FLV 优先（core `sdk_candidates` 排序） |
 
 ---
 
