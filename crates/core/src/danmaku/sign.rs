@@ -56,7 +56,7 @@ fn x_bogus_with(ms_stub: &str, counter: u8, r1: u8, r2: u8) -> String {
     bytes.extend_from_slice(&encrypted);
 
     let mut out = String::with_capacity(16);
-    for chunk in bytes.chunks_exact(3) {
+    for chunk in bytes.as_chunks::<3>().0 {
         let n = (chunk[0] as u32) << 16 | (chunk[1] as u32) << 8 | chunk[2] as u32;
         for j in 0..4 {
             out.push(ALPHABET[((n >> (18 - 6 * j)) & 0x3f) as usize] as char);
