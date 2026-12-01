@@ -1,0 +1,9 @@
+[package]
+name = "danmaku-engine"
+description = "抖音直播弹幕的轨道分配/排队/去重（纯逻辑，无 UI）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

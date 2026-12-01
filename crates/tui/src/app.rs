@@ -38,6 +38,41 @@ pub enum Screen {
     Discover,
 }
 
+impl Screen {
+    /// 页面名（测试追踪用）
+    pub fn name(self) -> &'static str {
+        match self {
+            Screen::Input => "Input",
+            Screen::Loading => "Loading",
+            Screen::Quality => "Quality",
+            Screen::Discover => "Discover",
+        }
+    }
+}
+
+/// 一次按键/操作触发的后台请求。
+///
+/// 正常运行时真的会去发网络请求；`offline` 模式下只把请求记进
+/// [`App::requests`]，由用户模拟测试注入对应的 [`Msg`]，
+/// 这样「按了什么键 → 应该发出什么请求 → 回什么消息 → 跳到哪一页」
+/// 可以逐条断言。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// 解析直播间
+    Resolve { rid: String },
+    /// 重新探测直链
+    Reprobe { urls: Vec<String> },
+    /// 拉「找直播」的一页
+    Page {
+        key: String,
+        id: &'static str,
+        ptype: &'static str,
+        offset: usize,
+        append: bool,
+        fresh: bool,
+    },
+}
+
 /// 找直播页的状态：分区下标、当前分区的房间、列表光标。
 #[derive(Default)]
 pub struct Discover {
@@ -85,6 +120,13 @@ pub struct App {
     pub hist_nav: bool,
     /// 找直播页
     pub discover: Discover,
+    /// 离线模式：不 spawn 线程，后台请求只记进 [`App::requests`]。
+    /// 用户模拟测试用（`tests/common/mod.rs`）。
+    pub offline: bool,
+    /// 后台请求流水：每次按键触发的解析/翻页/重测都会记一条
+    pub requests: Vec<Request>,
+    /// 测试注入的「后台线程」消息，[`App::poll`] 会先消费它
+    inbox: std::collections::VecDeque<Msg>,
     rx: Option<Receiver<Msg>>,
 }
 
@@ -121,6 +163,17 @@ fn probe_many(urls: Vec<String>, tx: &mpsc::Sender<Msg>) {
 
 impl App {
     pub fn new(dry_run: bool, initial: Option<String>) -> Self {
+        Self::build(dry_run, initial, false)
+    }
+
+    /// 不联网的 App：后台请求只记录不发出，由测试用 [`App::feed`] 注入结果。
+    ///
+    /// 注意 `initial` 会触发一次 [`Request::Resolve`]（不真的解析）。
+    pub fn offline(dry_run: bool, initial: Option<String>) -> Self {
+        Self::build(dry_run, initial, true)
+    }
+
+    fn build(dry_run: bool, initial: Option<String>, offline: bool) -> Self {
         let history = History::load();
         let had_initial = initial.as_ref().is_some_and(|s| !s.trim().is_empty());
         let mut input = initial.unwrap_or_default();
@@ -148,12 +201,25 @@ impl App {
             hist_marked: std::collections::HashSet::new(),
             hist_nav: false,
             discover: Discover::default(),
+            offline,
+            requests: Vec::new(),
+            inbox: std::collections::VecDeque::new(),
             rx: None,
         };
         if had_initial {
             app.start_resolve();
         }
         app
+    }
+
+    /// 注入一条后台消息并立刻处理（离线模式用）
+    pub fn feed(&mut self, msg: Msg) {
+        self.inbox.push_back(msg);
+    }
+
+    /// 最后一条后台请求（测试断言用）
+    pub fn last_request(&self) -> Option<&Request> {
+        self.requests.last()
     }
 
     pub fn spin(&mut self) {
@@ -185,6 +251,11 @@ impl App {
         self.hist_nav = false;
         self.screen = Screen::Loading;
         self.msg = format!("解析直播间 {rid} …");
+
+        self.requests.push(Request::Resolve { rid: rid.clone() });
+        if self.offline {
+            return;
+        }
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
@@ -359,6 +430,18 @@ impl App {
         append: bool,
         fresh: bool,
     ) {
+        self.requests.push(Request::Page {
+            key: key.clone(),
+            id,
+            ptype,
+            offset,
+            append,
+            fresh,
+        });
+        if self.offline {
+            return;
+        }
+
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
 
@@ -513,6 +596,10 @@ impl App {
             c.probe = Probe::PENDING;
         }
         self.msg = "重新探测直链…".into();
+        self.requests.push(Request::Reprobe { urls: urls.clone() });
+        if self.offline {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         thread::spawn(move || {
@@ -521,59 +608,81 @@ impl App {
         });
     }
 
+    /// 处理一条后台消息；返回 `false` 表示这一轮 poll 到此为止
+    fn dispatch(&mut self, msg: Msg) -> bool {
+        match msg {
+            Msg::Found { room, cands } => {
+                self.msg = format!(
+                    "{} · {}  (在线 {})  {} 条候选",
+                    room.nick,
+                    room.title,
+                    room.online,
+                    cands.len()
+                );
+                self.room = Some(room);
+                self.cands = cands;
+                self.sel = 0;
+                self.screen = Screen::Quality;
+                true
+            }
+            Msg::Probed { idx, probe } => {
+                if let Some(c) = self.cands.get_mut(idx) {
+                    c.probe = probe;
+                }
+                true
+            }
+            Msg::Failed(e) => {
+                self.error = Some(e);
+                self.screen = Screen::Input;
+                self.rx = None;
+                false
+            }
+            Msg::Discovered {
+                key,
+                page,
+                append,
+                fresh,
+            } => {
+                // 切分区太快时，丢弃过期结果
+                if self.discover.loaded_key.as_deref() == Some(key.as_str()) {
+                    self.apply_page(key, page, append, fresh);
+                }
+                self.rx = None;
+                false
+            }
+            Msg::DiscoverFailed { key, err } => {
+                if self.discover.loaded_key.as_deref() == Some(key.as_str()) {
+                    self.discover.loading = false;
+                    self.discover.err = Some(err);
+                }
+                self.rx = None;
+                false
+            }
+            Msg::Done => {
+                self.rx = None;
+                self.msg = "探测完成".into();
+                false
+            }
+        }
+    }
+
     pub fn poll(&mut self) {
+        // 测试注入的消息优先（`App::feed`）
+        while let Some(msg) = self.inbox.pop_front() {
+            if !self.dispatch(msg) {
+                return;
+            }
+        }
         loop {
-            let Some(rx) = self.rx.as_ref() else { return };
-            match rx.try_recv() {
-                Ok(Msg::Found { room, cands }) => {
-                    self.msg = format!(
-                        "{} · {}  (在线 {})  {} 条候选",
-                        room.nick,
-                        room.title,
-                        room.online,
-                        cands.len()
-                    );
-                    self.room = Some(room);
-                    self.cands = cands;
-                    self.sel = 0;
-                    self.screen = Screen::Quality;
-                }
-                Ok(Msg::Probed { idx, probe }) => {
-                    if let Some(c) = self.cands.get_mut(idx) {
-                        c.probe = probe;
+            let got = match self.rx.as_ref() {
+                Some(rx) => rx.try_recv(),
+                None => return,
+            };
+            match got {
+                Ok(msg) => {
+                    if !self.dispatch(msg) {
+                        return;
                     }
-                }
-                Ok(Msg::Failed(e)) => {
-                    self.error = Some(e);
-                    self.screen = Screen::Input;
-                    self.rx = None;
-                    return;
-                }
-                Ok(Msg::Discovered {
-                    key,
-                    page,
-                    append,
-                    fresh,
-                }) => {
-                    // 切分区太快时，丢弃过期结果
-                    if self.discover.loaded_key.as_deref() == Some(key.as_str()) {
-                        self.apply_page(key, page, append, fresh);
-                    }
-                    self.rx = None;
-                    return;
-                }
-                Ok(Msg::DiscoverFailed { key, err }) => {
-                    if self.discover.loaded_key.as_deref() == Some(key.as_str()) {
-                        self.discover.loading = false;
-                        self.discover.err = Some(err);
-                    }
-                    self.rx = None;
-                    return;
-                }
-                Ok(Msg::Done) => {
-                    self.rx = None;
-                    self.msg = "探测完成".into();
-                    return;
                 }
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {

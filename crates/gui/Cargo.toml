@@ -6,11 +6,21 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+# 纯状态机（不依赖 GPUI），供 tests/ 的用户模拟测试驱动
+name = "dy_live_gui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "dy-live-gui"
 path = "src/main.rs"
 
 [dependencies]
 dy-live-core = { path = "../core" }
+danmaku-engine = { path = "../danmaku-engine" }
 # 精确锁版本：GPUI Kit 迭代很快，升级必须单独验证
 gpui-kit = "=0.12.0"
+# libmpv 绑定（软件渲染 surface → GPUI RenderImage）
+rsmpv = { version = "=0.2.1", features = ["render"] }
+# 与 gpui-pre 0.3.15 相同的 image 版本，用来构造 RenderImage 的帧
+image = { version = "0.25", default-features = false }

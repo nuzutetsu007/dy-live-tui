@@ -4,7 +4,7 @@
 >
 > 最后更新：2026-12-01
 > 当前分支：`feat/gpui-mpv`（从 `master` 的 `v0.4.0-tui` 切出）
-> 当前阶段：**M2 已完成**，下一步 **M3（rsmpv 内嵌播放）**
+> 当前阶段：**功能完备**（M0–M4 完成；M5 按需求不需要扩展；余下为可选的 release/性能验收）
 
 ---
 
@@ -125,36 +125,52 @@ docs/migration-gpui.md         # 本文档
 - 验收：Wayland 实机上三个页面可交互；真实直播解析出 8 档清晰度并完成测速。
 - 说明：播放暂时调用系统 `mpv` 进程（M3 换成 rsmpv 内嵌）。
 
-### M3 libmpv 播放（rsmpv）
-- [ ] `rsmpv` 创建 handle，配置 `vo=libmpv`、`ao`、直播 cache、`--no-config` 策略
-- [ ] `render` feature：软件渲染 surface → BGRA/RGBA → `RenderImage` → `img()`
-- [ ] update 回调 → 原子标志 + 唤醒 GPUI（`AsyncApp`），主线程合并到刷新率
-- [ ] 属性观察：`time-pos/pause/volume/mute/eof-reached/idle-active/video-params/cache-buffering-state`
-- [ ] 播放控制条：播放/暂停、音量/静音、清晰度切换、重连、全屏
-- [ ] 外部 mpv 回退开关（缺 libmpv 时走旧逻辑）
-- 验收：真实直播连续 30 分钟；1080p60 额外 CPU < 单核 20%，掉帧 < 1%；超线先降渲染分辨率（`sw_size` 720p）。
+### M2.5 状态机抽取 + 用户模拟测试 ✅ 已完成
+- [x] `crates/gui/src/state.rs`：`AppState` / `Action` / `Effect` / `Snapshot`，不依赖 GPUI
+- [x] `DyLive` 用 `Deref` 持有 `AppState`，只保留视图与副作用执行（spawn/播放/输入框）
+- [x] 路由/解析/找直播的后台结果带 `request_id` / `probe_epoch`，迟到结果直接丢弃
+- [x] 画面行数据（历史/清晰度/房间列表/分区栏）改由 `AppState::page()` 提供，渲染与测试同源
+- [x] `crates/gui/tests/user_sim.rs`：48 个用户模拟用例，逐按键记录状态跳转和画面文本
+- [x] 修复：离开解析页不取消任务、找直播 loading 卡死、`p` 跨页播放、子分区越界调用
+- [x] 文档：`docs/user-sim-tests.md`（覆盖范围、不变量、已知问题），样例 trace `docs/user-sim-trace-example.md`
+- 验收：`cargo test -p dy-live-gui --test user_sim` 全绿（离线）
 
-### M4 弹幕引擎
-- [ ] `crates/danmaku-engine`：轨道分配、碰撞、排队、去重、scroll/top/bottom
-- [ ] 单测覆盖：轨道不重叠、追不上、固定弹幕占轨、过期丢弃、LRU 去重
-- [ ] 设置：字号 14–30、透明度 0.2–1、区域 25/50/75/100%、时长 5–20s、颜色、描边、平台彩色、低配、屏蔽词
-- [ ] GPUI canvas 自绘：`shape_line` 测宽并缓存；描边 = 深色偏移多次绘制
-- [ ] 时钟跟 mpv `pause` 冻结；恢复后继续
-- [ ] 右侧聊天栏（虚拟列表，自动贴底；用户上滑时不抢）
-- [ ] 礼物/在线人数走系统行，不进滚动弹幕
-- 验收：单测全绿 + 录屏看观感（密度、速度、描边、中文渲染）。
+### M3 libmpv 播放（rsmpv）🔄 核心完成，性能验收待做
+- [x] `rsmpv` 创建 handle，配置 `vo=libmpv`、`hwdec=auto-safe`、直播 cache、`--no-config` 策略
+- [x] `render` feature：软件渲染 `Bgr0` → 补 alpha → `RenderImage` → `img()`
+- [x] update 回调 + 条件变量唤醒渲染线程；GPUI 每帧取最新画面（丢旧帧）
+- [x] 属性观察：`pause/time-pos/duration/volume/mute/paused-for-cache/eof-reached` + `dwidth/dheight`
+- [x] 播放控制条：播放/暂停、音量 ±10/静音、清晰度切换、重连、全屏
+- [x] 外部 mpv 回退：`DY_LIVE_MPV_MODE=external` 或内嵌初始化失败时自动走旧逻辑
+- [x] 正确竖屏裁剪：按 `dwidth/dheight` 计算显示尺寸，视频容器 `overflow_hidden`
+- [x] 无头自检：`dy-live-gui --probe <文件|直链> [out.ppm]`，不需要窗口
+- [ ] 性能验收：release 下真实直播连续 30 分钟；1080p60 额外 CPU < 单核 20%，掉帧 < 1%
+- 说明：debug 构建下软件渲染 1080p 约 50% 单核，release 待测；超线先降渲染分辨率。
 
-### M5 找直播 + 设置
-- [ ] `TabBar` 分区 + `Select` 游戏子分区 + 排序切换
-- [ ] 虚拟列表 + 封面异步 `Image` + 滚动加载
-- [ ] 设置持久化（配置文件，替代 TUI 的 cache 约定）
+### M4 弹幕引擎 ✅ 已完成
+- [x] `crates/danmaku-engine`：轨道分配、追尾判定、排队、1.6s 超时丢弃、400 条 LRU 去重
+- [x] scroll / top / bottom；固定弹幕独占轨道到期
+- [x] 11 个单测：轨道不重叠、追不上、固定弹幕占轨、过期丢弃、去重、限速
+- [x] 设置：字号 14–30、透明度 20%–100%、区域 25/50/75/100%、时长 5–20s、低配开关
+- [x] GPUI canvas 自绘：`shape_line` 按 (文本, 颜色, 字号) 缓存宽度；四条偏移深色描边
+- [x] 时钟只在播放时推进，`pause` 冻结（弹幕停在原地）
+- [x] 弹幕 WebSocket 后台线程 → channel → 每帧推入引擎；在线人数显示在播放页头部
+- [x] 视频区域内裁剪（不越过黑边）；白色为主，少量按用户哈希上色，礼物金色
+- [x] 按用户确认：不需要右侧聊天框，也不需要屏蔽词
+- 验收：单测全绿 + Wayland 实机验证（密度、速度、描边、中文渲染均正常）。
+
+### M5 找直播 + 设置 ✅ 功能已满足（按用户确认）
+- [x] 分区按钮 + 游戏子分区 + 排序/刷新/下一批（M2 已实现）
+- [x] 文本房间列表满足使用；不需要封面异步 `Image` / 虚拟列表
+- [x] 弹幕设置有运行时调项；不需要额外设置页持久化
 - 验收：与 TUI 的分区/分页/去重逻辑一致。
 
-### M6 收尾
+### M6 收尾（可选）
 - [ ] 功能对照表逐项打勾（输入/解析/测速/播放/历史/找直播/弹幕/快捷键）
 - [ ] README 重写（GUI 为主，TUI 保留说明）
 - [ ] release 流水线：workspace + GUI 系统依赖
 - [ ] NOTICE/许可复核（core 仍含 AGPL 移植代码）
+- [ ] 性能验收：release 下 1080p60 长时间播放
 
 ---
 
@@ -246,6 +262,12 @@ cargo run -p dy-live-tui -- --help
 # GUI（M2 之后）
 cargo run -p dy-live-gui
 
+# 无头测试（不需要窗口）
+cargo test -p dy-live-gui --test user_sim   # 状态机 / 用户模拟
+cargo test -p danmaku-engine                # 弹幕轨道逻辑
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30 -t 3 -pix_fmt yuv420p -c:v libx264 /tmp/probe.mp4
+./target/debug/dy-live-gui --probe /tmp/probe.mp4 /tmp/probe.ppm   # 播放管线自检
+
 # 本地看参考文档
 python3 -m http.server -d refs/gpui-kit/0.12.0/html 8000
 # 然后打开 http://localhost:8000/docs/getting-started.html
@@ -265,3 +287,6 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 | 2026-12-01 | M1：文件搬入 `crates/core`、`crates/tui`，workspace 编译/测试全绿 |
 | 2026-12-01 | 新增本文档 + `refs/` gitignore + 参考文档 VERSION 记录 |
 | 2026-12-01 | M2：`crates/gui`（GPUI Kit 0.12.0）Home/Resolve/Discover 跑通，默认暗色，实机验证解析与测速 |
+| 2026-12-01 | M2.5：GUI 状态机抽到 `state.rs`，新增 48 个用户模拟用例（`tests/user_sim.rs`） |
+| 2026-12-01 | M3：rsmpv 内嵌播放 + 软件帧 + 控制条 + 外部 mpv 回退 + `--probe` 无头自检 |
+| 2026-12-01 | M4：`danmaku-engine`（11 测试）+ GPUI canvas 弹幕 + 设置行 + 暂停冻结 |

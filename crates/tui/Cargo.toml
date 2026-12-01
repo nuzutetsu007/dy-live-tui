@@ -6,6 +6,11 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+# 状态机与渲染拆成 lib，供 tests/ 里的「用户模拟」集成测试直接驱动
+name = "dy_live_tui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "dy-live-tui"
 path = "src/main.rs"

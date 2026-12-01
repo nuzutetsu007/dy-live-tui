@@ -1,12 +1,9 @@
-mod app;
-mod mpv;
-mod ui;
-
-use app::{App, Screen};
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use dy_live_core::{danmaku, douyin, history};
+use dy_live_tui::app::{App, Screen};
+use dy_live_tui::{mpv, ui};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::{self, stdout, Stdout};

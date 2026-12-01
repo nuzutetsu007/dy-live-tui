@@ -1,12 +1,20 @@
 //! 应用根视图：页面路由 + 解析/找直播的异步状态。
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::time::Instant;
 
-use dy_live_core::discover::{self, RoomCard};
-use dy_live_core::douyin::{self, Candidate, Probe, Room};
-use dy_live_core::history::{self, Entry, History};
+use crate::danmaku::{paint_items, DanmakuCache};
+use crate::player::Player;
+use danmaku_engine::{Config as DanmakuConfig, Engine, Item as DanmakuItem, Mode as DanmakuMode};
+use dy_live_core::danmaku as live_danmaku;
+use dy_live_core::discover;
+use dy_live_core::douyin::{self, Probe};
+use dy_live_core::history::{self, History};
+use dy_live_gui::state::{Action, AppState, Effect, Screen};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -14,14 +22,6 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Screen {
-    Home,
-    Loading,
-    Quality,
-    Discover,
-}
 
 actions!(
     dylive,
@@ -34,49 +34,95 @@ actions!(
         ReloadAction,
         LoadMoreAction,
         SortAction,
-        PlayAction
+        PlayAction,
+        DanmakuSettingsAction
     ]
 );
 
-/// 找直播页状态（对齐 TUI 的 `app::Discover`）。
-#[derive(Default)]
-struct DiscoverState {
-    sel: usize,
-    sub: usize,
-    rooms: Vec<RoomCard>,
-    cursor: Option<usize>,
-    loading: bool,
-    err: Option<String>,
-    loaded_key: Option<String>,
-    offset: usize,
-    exhausted: bool,
-    fallback: bool,
-    sort_asc: bool,
-    seen: HashMap<String, HashSet<String>>,
-    request_id: u64,
+/// 弹幕 WebSocket 的后台线程 + 接收端。
+struct ChatFeed {
+    rx: Receiver<live_danmaku::ws::Notice>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// 找直播页状态在 `state::DiscoverState` 里。
 pub struct DyLive {
     input: Entity<InputState>,
     focus_handle: FocusHandle,
     focused_once: bool,
-    screen: Screen,
-    history: History,
+    state: AppState,
 
-    room: Option<Room>,
-    cands: Vec<Candidate>,
-    sel: usize,
+    player: Option<Player>,
+    player_frame: Option<Arc<RenderImage>>,
 
-    disc: DiscoverState,
-
-    status: String,
-    error: Option<String>,
+    danmaku: Engine,
+    danmaku_config: DanmakuConfig,
+    dm_cache: Rc<RefCell<DanmakuCache>>,
+    dm_clock_ms: f64,
+    dm_last_tick: Option<Instant>,
+    dm_seq: u64,
+    chat: Option<ChatFeed>,
+    dm_status: String,
+    online: Option<u64>,
+    dm_settings_open: bool,
 
     resolve_task: Option<Task<()>>,
     discover_task: Option<Task<()>>,
     play_task: Option<Task<()>>,
 
     _input_sub: Subscription,
+}
+
+impl std::ops::Deref for DyLive {
+    type Target = AppState;
+    fn deref(&self) -> &AppState {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for DyLive {
+    fn deref_mut(&mut self) -> &mut AppState {
+        &mut self.state
+    }
+}
+
+fn chat_status_text(status: &live_danmaku::ws::Status) -> String {
+    use live_danmaku::ws::Status;
+    match status {
+        Status::Connecting { attempt, host } => {
+            format!("弹幕连接中（第 {attempt} 次 · {host}）")
+        }
+        Status::Connected => "弹幕已连接".into(),
+        Status::Retry {
+            attempt,
+            wait,
+            reason,
+        } => format!("弹幕重连（第 {attempt} 次，{}s）：{reason}", wait.as_secs()),
+        Status::GaveUp { reason } => format!("弹幕断开：{reason}"),
+    }
+}
+
+/// 大部分弹幕保持白色，少量按用户哈希上色，避免整屏花。
+fn chat_color(seed: &str) -> u32 {
+    const PALETTE: [u32; 6] = [
+        0xFFFF_FFFF,
+        0xFFFF_E066,
+        0xFF7F_DBFF,
+        0xFFFF_9EC4,
+        0xFF9A_E6B4,
+        0xFFD6_BCFA,
+    ];
+    let mut hash = 2_166_136_261u32;
+    for byte in seed.bytes() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    if hash % 10 < 7 {
+        0xFFFF_FFFF
+    } else {
+        PALETTE[(hash as usize / 10) % PALETTE.len()]
+    }
 }
 
 /// 并发探测（最多 4 路），与 TUI 的 `probe_many` 一致。
@@ -115,37 +161,67 @@ impl DyLive {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let history = History::load();
         let first_rid = history.entries().first().map(|e| e.rid.clone());
+        let mut state = AppState::new(history);
+        if let Some(rid) = first_rid.clone() {
+            state.set_input(rid);
+        }
 
         let input = cx.new(|cx| {
-            let mut state =
+            let mut input =
                 InputState::new(window, cx).placeholder("房间号或链接，例如 456497901213");
             if let Some(rid) = first_rid.clone() {
-                state = state.default_value(rid);
+                input = input.default_value(rid);
             }
-            state
+            input
         });
 
-        let input_sub = cx.subscribe_in(&input, window, |this, state, event, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                let value = state.read(cx).value();
-                this.input
-                    .update(cx, |s, cx| s.set_value(value, window, cx));
-                this.start_resolve(cx);
-            }
-        });
+        let input_sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let value = input.read(cx).value();
+                    this.input
+                        .update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+                    this.state.set_input(value);
+                    let mut fx = Vec::new();
+                    this.state.begin_resolve(&mut fx);
+                    this.run(fx, window, cx);
+                }
+                InputEvent::Change => {
+                    this.state.set_input(input.read(cx).value());
+                }
+                _ => {}
+            },
+        );
+
+        let danmaku_config = if std::env::var("DY_LIVE_DANMAKU_LOW_PERF")
+            .map(|value| value == "1")
+            .unwrap_or(false)
+        {
+            DanmakuConfig::low_perf()
+        } else {
+            DanmakuConfig::default()
+        };
+        let danmaku = Engine::new(danmaku_config.clone());
 
         Self {
             input,
             focus_handle: cx.focus_handle(),
             focused_once: false,
-            screen: Screen::Home,
-            history,
-            room: None,
-            cands: Vec::new(),
-            sel: 0,
-            disc: DiscoverState::default(),
-            status: "输入房间号，或去「找直播」挑一个".into(),
-            error: None,
+            state,
+            player: None,
+            player_frame: None,
+            danmaku,
+            danmaku_config,
+            dm_cache: Rc::new(RefCell::new(DanmakuCache::default())),
+            dm_clock_ms: 0.0,
+            dm_last_tick: None,
+            dm_seq: 0,
+            chat: None,
+            dm_status: String::new(),
+            online: None,
+            dm_settings_open: false,
             resolve_task: None,
             discover_task: None,
             play_task: None,
@@ -153,106 +229,262 @@ impl DyLive {
         }
     }
 
-    // ---------------------------------------------------------------- 解析
+    // ---------------------------------------------------------------- 副作用执行
 
-    fn start_resolve(&mut self, cx: &mut Context<Self>) {
-        let Some(rid) = douyin::normalize_rid(&self.input.read(cx).value()) else {
-            self.error = Some(
-                "房间号或链接不对（例：456497901213 或 https://live.douyin.com/456497901213）"
-                    .into(),
-            );
-            self.screen = Screen::Home;
-            cx.notify();
-            return;
-        };
-
-        self.error = None;
-        self.room = None;
-        self.cands.clear();
-        self.sel = 0;
-        self.screen = Screen::Loading;
-        self.status = format!("解析直播间 {rid} …");
-        self.resolve_task = None;
+    /// 执行状态机吐出的效果。
+    fn run(&mut self, fx: Vec<Effect>, window: &mut Window, cx: &mut Context<Self>) {
+        for effect in fx {
+            match effect {
+                Effect::CancelResolve => self.resolve_task = None,
+                Effect::CancelDiscover => self.discover_task = None,
+                Effect::LeavePlayer => self.leave_player(),
+                Effect::FocusRoot => window.focus(&self.focus_handle, cx),
+                Effect::FocusInput => self.input.update(cx, |input, cx| input.focus(window, cx)),
+                Effect::SetInput(text) => {
+                    self.state.input = text.clone();
+                    self.input
+                        .update(cx, |input, cx| input.set_value(text.clone(), window, cx));
+                }
+                Effect::Resolve { request_id, rid } => self.spawn_resolve(request_id, rid, cx),
+                Effect::Reprobe { epoch, urls } => self.spawn_probe(epoch, urls, cx),
+                Effect::FetchPage {
+                    request_id,
+                    key,
+                    id,
+                    ptype,
+                    offset,
+                    append: _,
+                    fresh,
+                } => self.spawn_page(request_id, key, id, ptype, offset, fresh, cx),
+                Effect::Play {
+                    url,
+                    title,
+                    rid,
+                    nick,
+                    room_title,
+                    quality,
+                } => self.start_play(url, title, rid, nick, room_title, quality, window, cx),
+                Effect::TogglePause => {
+                    if let Some(player) = self.player.as_ref() {
+                        player.toggle_pause();
+                        self.state.status = player.status_line();
+                    }
+                    self.resume_pump(window, cx);
+                }
+                Effect::ReloadPlayer => {
+                    if let Some(player) = self.player.as_ref() {
+                        player.reload();
+                    }
+                    self.state.status = "重连中…".into();
+                    self.resume_pump(window, cx);
+                }
+            }
+        }
         cx.notify();
+    }
 
+    fn spawn_resolve(&mut self, request_id: u64, rid: String, cx: &mut Context<Self>) {
         self.resolve_task = Some(cx.spawn(async move |this, cx| {
             let resolved = cx
-                .background_spawn({
-                    let rid = rid.clone();
-                    async move { douyin::resolve(&rid) }
-                })
+                .background_spawn(async move { douyin::resolve(&rid) })
                 .await;
 
-            let (room, cands) = match resolved {
-                Ok(pair) => pair,
-                Err(err) => {
-                    _ = this.update(cx, |view, cx| {
-                        view.error = Some(err);
-                        view.screen = Screen::Home;
-                        view.status = "解析失败".into();
-                        cx.notify();
-                    });
-                    return;
-                }
-            };
-
-            let urls: Vec<String> = cands.iter().map(|c| c.url.clone()).collect();
-            let room_for_update = room.clone();
-            let cands_for_update = cands.clone();
-            _ = this.update(cx, |view, cx| {
-                view.room = Some(room_for_update);
-                view.cands = cands_for_update;
-                view.sel = 0;
-                view.screen = Screen::Quality;
-                view.status = "解析完成，正在测连通…".into();
+            let next = this.update(cx, |view, cx| {
+                let next = view.state.on_resolve(request_id, resolved);
                 cx.notify();
+                next
             });
+            let Ok(Some((epoch, urls))) = next else {
+                return;
+            };
 
             let probes = cx.background_spawn(async move { probe_all(urls) }).await;
 
             _ = this.update(cx, |view, cx| {
-                for (cand, probe) in view.cands.iter_mut().zip(probes) {
-                    cand.probe = probe;
-                }
-                view.status = "测速完成，选一档播放".into();
+                view.state.on_probes(epoch, probes);
                 cx.notify();
             });
         }));
     }
 
-    fn reprobe(&mut self, cx: &mut Context<Self>) {
-        if self.cands.is_empty() {
-            return;
-        }
-        let urls: Vec<String> = self.cands.iter().map(|c| c.url.clone()).collect();
-        self.status = "重新测连通…".into();
-        cx.notify();
+    fn spawn_probe(&mut self, epoch: u64, urls: Vec<String>, cx: &mut Context<Self>) {
         self.resolve_task = Some(cx.spawn(async move |this, cx| {
             let probes = cx.background_spawn(async move { probe_all(urls) }).await;
             _ = this.update(cx, |view, cx| {
-                for (cand, probe) in view.cands.iter_mut().zip(probes) {
-                    cand.probe = probe;
-                }
-                view.status = "测速完成".into();
+                view.state.on_reprobed(epoch, probes);
                 cx.notify();
             });
         }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_page(
+        &mut self,
+        request_id: u64,
+        key: String,
+        id: &'static str,
+        ptype: &'static str,
+        offset: usize,
+        fresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.discover_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(
+                    async move { discover::fetch_page(&key, id, ptype, offset, fresh) },
+                )
+                .await;
+            _ = this.update(cx, |view, cx| {
+                view.state.on_page(request_id, result);
+                cx.notify();
+            });
+        }));
+    }
+
+    // ---------------------------------------------------------------- 入口包装
+
+    fn start_resolve(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value();
+        self.state.set_input(text);
+        let mut fx = Vec::new();
+        self.state.begin_resolve(&mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::GoHome, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn open_discover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::OpenDiscover, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.state.move_selection(delta);
+        cx.notify();
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::Confirm, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::Reload, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn load_more_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::LoadMore, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn sort_action(&mut self, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::Sort, &mut fx);
+        debug_assert!(fx.is_empty(), "排序不该产生副作用");
+        cx.notify();
+    }
+
+    fn reprobe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::LoadMore, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn play_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.dispatch(Action::Play, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn load_category(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.load_category(idx, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn load_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.load_current(&mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.load_more(&mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn change_sub(&mut self, sub: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut fx = Vec::new();
+        self.state.change_sub(sub, &mut fx);
+        self.run(fx, window, cx);
+    }
+
+    fn toggle_sort(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_sort();
+        cx.notify();
     }
 
     // ---------------------------------------------------------------- 播放（M2 临时：外部 mpv）
 
-    fn play_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(cand) = self.cands.get(self.sel) else {
-            return;
-        };
-        let url = cand.url.clone();
-        let Some(room) = self.room.clone() else {
-            return;
-        };
-        let title = format!("{} · {}", room.nick, room.title);
-
+    #[allow(clippy::too_many_arguments)]
+    fn start_play(
+        &mut self,
+        url: String,
+        title: String,
+        rid: String,
+        nick: String,
+        room_title: String,
+        quality: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.error = None;
-        self.status = "启动系统 mpv …（M3 会换成内嵌播放）".into();
+
+        let force_external = std::env::var("DY_LIVE_MPV_MODE")
+            .map(|value| value.eq_ignore_ascii_case("external"))
+            .unwrap_or(false);
+
+        if !force_external {
+            match Player::new(url.clone(), title.clone()) {
+                Ok(player) => {
+                    self.state.record_play(&rid, &nick, &room_title);
+                    self.player = Some(player);
+                    self.player_frame = None;
+                    self.start_chat();
+                    self.state.on_play_started(&quality);
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                    cx.on_next_frame(window, |this, window, cx| this.pump_frames(window, cx));
+                    return;
+                }
+                Err(err) => self.state.on_play_unavailable(&err.to_string()),
+            }
+        }
+
+        self.play_external(url, title, rid, nick, room_title, cx);
+    }
+
+    /// 兜底：起一个系统 mpv 进程（没有 libmpv 或设置 `DY_LIVE_MPV_MODE=external` 时）。
+    fn play_external(
+        &mut self,
+        url: String,
+        title: String,
+        rid: String,
+        nick: String,
+        room_title: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
         cx.notify();
 
         self.play_task = Some(cx.spawn(async move |this, cx| {
@@ -274,11 +506,7 @@ impl DyLive {
 
             _ = this.update(cx, |view, cx| {
                 match result {
-                    Ok(true) => {
-                        view.history.add(&room.rid, &room.nick, &room.title);
-                        view.status = "mpv 已退出".into();
-                    }
-                    Ok(false) => view.status = "mpv 退出码非 0".into(),
+                    Ok(ok) => view.state.on_external_exit(ok, &rid, &nick, &room_title),
                     Err(err) => view.error = Some(err),
                 }
                 cx.notify();
@@ -286,285 +514,213 @@ impl DyLive {
         }));
     }
 
-    // ---------------------------------------------------------------- 找直播
-
-    fn open_discover(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        self.screen = Screen::Discover;
-        let (key, ..) = self.current_partition();
-        if self.disc.loaded_key.as_deref() != Some(key.as_str()) {
-            self.load_current(cx);
-        }
-        cx.notify();
-    }
-
-    fn current_partition(&self) -> (String, &'static str, &'static str, String) {
-        let cat = discover::CATEGORIES[self.disc.sel];
-        if cat.key == "4_103" && self.disc.sub > 0 {
-            let sub = discover::GAME_SUBS[self.disc.sub - 1];
-            (
-                format!("{}:{}", cat.key, sub.id),
-                sub.id,
-                sub.ptype,
-                format!("{} · {}", cat.name, sub.name),
-            )
-        } else if cat.key == "4_103" {
-            (
-                cat.key.to_string(),
-                cat.id,
-                "4",
-                format!("{} · 综合", cat.name),
-            )
-        } else {
-            (cat.key.to_string(), cat.id, "4", cat.name.to_string())
-        }
-    }
-
-    fn load_category(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let idx = idx.min(discover::CATEGORIES.len() - 1);
-        if idx != self.disc.sel {
-            self.disc.sub = 0;
-        }
-        self.disc.sel = idx;
-        self.load_current(cx);
-    }
-
-    fn load_current(&mut self, cx: &mut Context<Self>) {
-        let (key, id, ptype, label) = self.current_partition();
-        self.disc.rooms.clear();
-        self.disc.cursor = None;
-        self.disc.offset = 0;
-        self.disc.exhausted = false;
-        self.disc.fallback = false;
-        self.disc.err = None;
-        self.disc.loading = true;
-        self.disc.loaded_key = Some(key.clone());
-        self.status = format!("拉取「{label}」…");
-        cx.notify();
-        self.spawn_page(key, id, ptype, 0, false, false, cx);
-    }
-
-    fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.disc.loading {
-            return;
-        }
-        let (key, id, ptype, label) = self.current_partition();
-        if self.disc.loaded_key.as_deref() != Some(key.as_str()) {
-            self.load_current(cx);
-            return;
-        }
-        if self.disc.fallback {
-            self.status = format!("「{label}」当前是热榜回退数据，不能翻页");
-            cx.notify();
-            return;
-        }
-        if self.disc.exhausted {
-            self.status = format!("「{label}」已看完（{} 个）", self.disc.rooms.len());
-            cx.notify();
-            return;
-        }
-        let offset = self.disc.offset;
-        self.disc.loading = true;
-        self.disc.err = None;
-        self.status = format!("拉取「{label}」下一批…");
-        cx.notify();
-        self.spawn_page(key, id, ptype, offset, true, false, cx);
-    }
-
-    fn change_sub(&mut self, sub: usize, cx: &mut Context<Self>) {
-        if self.disc.sub == sub {
-            return;
-        }
-        self.disc.sub = sub;
-        self.load_current(cx);
-    }
-
-    fn toggle_sort(&mut self, cx: &mut Context<Self>) {
-        self.disc.sort_asc = !self.disc.sort_asc;
-        self.sort_rooms();
-        self.status = if self.disc.sort_asc {
-            "人数升序：小主播在前".into()
-        } else {
-            "人数降序：大主播在前".into()
+    /// 内嵌播放时每帧从 mpv 取最新画面；暂停或结束时停止循环。
+    fn pump_frames(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (frame, snapshot, status) = match self.player.as_ref() {
+            Some(player) => (player.take_frame(), player.snapshot(), player.status_line()),
+            None => return,
         };
+
+        if let Some(frame) = frame {
+            self.player_frame = Some(frame);
+        }
+        self.status = status;
+
+        let playing = !snapshot.pause && !snapshot.ended && snapshot.error.is_none();
+        if playing {
+            let now = Instant::now();
+            let delta = self
+                .dm_last_tick
+                .map(|last| now.duration_since(last).as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            self.dm_last_tick = Some(now);
+            self.dm_clock_ms += delta.clamp(0.0, 100.0);
+        } else {
+            self.dm_last_tick = None;
+        }
+
+        // 先按当前视频显示尺寸更新轨道，再推入新弹幕，避免用默认 1280 计算速度。
+        let (src_w, src_h) = (snapshot.width as f32, snapshot.height as f32);
+        if src_w > 0.0 && src_h > 0.0 {
+            let chrome_height = self.chrome_height();
+            let viewport = window.viewport_size();
+            let avail_w = viewport.width.as_f32().max(120.0);
+            let avail_h = (viewport.height.as_f32() - chrome_height).max(120.0);
+            let scale = (avail_w / src_w).min(avail_h / src_h);
+            self.danmaku.set_viewport(src_w * scale, src_h * scale);
+            self.drain_chat(window);
+        }
+        self.danmaku.advance(self.dm_clock_ms);
         cx.notify();
+
+        if playing {
+            cx.on_next_frame(window, |this, window, cx| this.pump_frames(window, cx));
+        }
     }
 
-    fn sort_rooms(&mut self) {
-        let keep = self
-            .disc
-            .cursor
-            .and_then(|ix| self.disc.rooms.get(ix).map(|room| room.rid.clone()));
-        let asc = self.disc.sort_asc;
-        self.disc.rooms.sort_by(|a, b| {
-            let ord = a.viewers.cmp(&b.viewers);
-            if asc {
-                ord
-            } else {
-                ord.reverse()
+    fn resume_pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(player) = self.player.as_ref() {
+            if player.is_running() && !player.snapshot().pause {
+                cx.on_next_frame(window, |this, window, cx| this.pump_frames(window, cx));
             }
-        });
-        self.disc.cursor = keep
-            .and_then(|rid| self.disc.rooms.iter().position(|r| r.rid == rid))
-            .or(if self.disc.rooms.is_empty() {
-                None
-            } else {
-                Some(0)
-            });
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_page(
-        &mut self,
-        key: String,
-        id: &'static str,
-        ptype: &'static str,
-        offset: usize,
-        append: bool,
-        fresh: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.disc.request_id = self.disc.request_id.wrapping_add(1);
-        let request_id = self.disc.request_id;
-        self.discover_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(
-                    async move { discover::fetch_page(&key, id, ptype, offset, fresh) },
-                )
-                .await;
+    fn leave_player(&mut self) {
+        self.stop_chat();
+        self.player = None;
+        self.player_frame = None;
+        self.danmaku = Engine::new(self.danmaku_config.clone());
+        self.dm_clock_ms = 0.0;
+        self.dm_last_tick = None;
+        self.dm_seq = 0;
+        self.online = None;
+        self.dm_status.clear();
+    }
 
-            _ = this.update(cx, |view, cx| {
-                if view.disc.request_id != request_id {
-                    return;
+    // ---------------------------------------------------------------- 弹幕
+
+    /// 为当前房间启动弹幕 WebSocket。房间信息来自状态机里的 `room`。
+    fn start_chat(&mut self) {
+        self.stop_chat();
+        let Some(room) = self.state.room.as_ref() else {
+            return;
+        };
+        if room.id_str.is_empty() {
+            self.dm_status = "没有 room_id，弹幕不可用".into();
+            return;
+        }
+
+        let args = live_danmaku::protocol::Args {
+            web_rid: room.rid.clone(),
+            room_id: room.id_str.clone(),
+            user_id: live_danmaku::sign::visitor_id(),
+            cookie: room.cookie.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("danmaku-ws".into())
+            .spawn(move || {
+                live_danmaku::ws::run(
+                    &args,
+                    live_danmaku::protocol::HANDSHAKE_UA,
+                    None,
+                    &stop_thread,
+                    &mut |notice| {
+                        let _ = tx.send(notice);
+                    },
+                );
+            })
+            .ok();
+
+        self.chat = Some(ChatFeed { rx, stop, thread });
+        self.dm_status = "连接弹幕…".into();
+    }
+
+    fn stop_chat(&mut self) {
+        if let Some(mut feed) = self.chat.take() {
+            feed.stop.store(true, Ordering::Relaxed);
+            if let Some(thread) = feed.thread.take() {
+                // 读超时最多 1 秒，放到后台 join，别卡 UI。
+                std::thread::spawn(move || {
+                    let _ = thread.join();
+                });
+            }
+        }
+    }
+
+    fn drain_chat(&mut self, window: &mut Window) {
+        let mut notices = Vec::new();
+        if let Some(feed) = self.chat.as_ref() {
+            while let Ok(notice) = feed.rx.try_recv() {
+                notices.push(notice);
+            }
+        }
+        for notice in notices {
+            match notice {
+                live_danmaku::ws::Notice::Status(status) => {
+                    self.dm_status = chat_status_text(&status);
                 }
-                match result {
-                    Ok(page) => view.apply_page(page, append, fresh),
-                    Err(err) => {
-                        view.disc.loading = false;
-                        view.disc.err = Some(err.clone());
-                        view.status = format!("拉取失败：{err}");
+                live_danmaku::ws::Notice::Events(events) => {
+                    for event in events {
+                        self.push_chat_event(event, window);
                     }
                 }
-                cx.notify();
-            });
-        }));
+            }
+        }
     }
 
-    fn apply_page(&mut self, page: discover::Page, append: bool, fresh: bool) {
-        let (key, ..) = self.current_partition();
-        let raw_count = page.rooms.len();
-        let key_seen = self.disc.seen.entry(key.clone()).or_default();
-        if fresh {
-            key_seen.clear();
-        }
-
-        let mut added = 0usize;
-        if append {
-            let mut existing: HashSet<String> =
-                self.disc.rooms.iter().map(|r| r.rid.clone()).collect();
-            for room in page.rooms {
-                if !existing.insert(room.rid.clone()) {
-                    continue;
+    fn push_chat_event(&mut self, event: live_danmaku::protocol::Event, window: &mut Window) {
+        match event {
+            live_danmaku::protocol::Event::Chat { user, text, id, .. } => {
+                if text.trim().is_empty() {
+                    return;
                 }
-                key_seen.insert(room.rid.clone());
-                self.disc.rooms.push(room);
-                added += 1;
+                let color = chat_color(&user);
+                self.push_danmaku(id, text, color, DanmakuMode::Scroll, window);
             }
+            live_danmaku::protocol::Event::Gift {
+                user,
+                name,
+                count,
+                id,
+                ..
+            } => {
+                let text = if count > 1 {
+                    format!("{user} 送出 {name} ×{count}")
+                } else {
+                    format!("{user} 送出 {name}")
+                };
+                self.push_danmaku(id, text, 0xFFF0_C040, DanmakuMode::Scroll, window);
+            }
+            live_danmaku::protocol::Event::Online(value) => self.online = Some(value),
+        }
+    }
+
+    fn push_danmaku(
+        &mut self,
+        id: String,
+        text: String,
+        color: u32,
+        mode: DanmakuMode,
+        window: &mut Window,
+    ) {
+        let font_size = px(self.danmaku_config.font_size);
+        let hsla: Hsla = rgba(color).into();
+        let width = self
+            .dm_cache
+            .borrow_mut()
+            .measure(&text, color, hsla, font_size, window);
+        let id = if id.is_empty() {
+            self.dm_seq = self.dm_seq.wrapping_add(1);
+            format!("local-{}", self.dm_seq)
         } else {
-            let mut dedup = HashSet::new();
-            let mut rooms = Vec::with_capacity(raw_count);
-            for room in page.rooms {
-                if !dedup.insert(room.rid.clone()) {
-                    continue;
-                }
-                key_seen.insert(room.rid.clone());
-                rooms.push(room);
-            }
-            added = rooms.len();
-            self.disc.rooms = rooms;
-        }
-
-        self.disc.loading = false;
-        self.disc.err = None;
-        self.disc.offset = page.next_offset;
-        self.disc.exhausted = page.exhausted;
-        self.disc.fallback = page.fallback;
-        if self.disc.cursor.is_none() && !self.disc.rooms.is_empty() {
-            self.disc.cursor = Some(0);
-        }
-        self.status = format!(
-            "本页 {} 个，当前共 {} 个{}{}",
-            raw_count,
-            self.disc.rooms.len(),
-            if added < raw_count {
-                "（去重后）"
-            } else {
-                ""
+            id
+        };
+        self.danmaku.push(
+            DanmakuItem {
+                id,
+                text,
+                color,
+                mode,
+                width_px: width,
             },
-            if page.fallback { "，热榜回退" } else { "" },
+            self.dm_clock_ms,
         );
     }
 
-    // ---------------------------------------------------------------- 页面
-
-    fn go_home(&mut self, cx: &mut Context<Self>) {
-        self.screen = Screen::Home;
-        self.error = None;
-        cx.notify();
+    fn recreate_danmaku(&mut self) {
+        self.danmaku = Engine::new(self.danmaku_config.clone());
+        self.dm_clock_ms = 0.0;
     }
 
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        match self.screen {
-            Screen::Quality if !self.cands.is_empty() => {
-                let max = self.cands.len() as isize - 1;
-                self.sel = (self.sel as isize + delta).clamp(0, max) as usize;
-            }
-            Screen::Discover if !self.disc.rooms.is_empty() => {
-                let max = self.disc.rooms.len() as isize - 1;
-                let cur = self.disc.cursor.unwrap_or(0) as isize;
-                self.disc.cursor = Some((cur + delta).clamp(0, max) as usize);
-            }
-            _ => return,
-        }
-        cx.notify();
-    }
-
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.screen {
-            Screen::Quality => self.play_selected(cx),
-            Screen::Discover => {
-                let Some(ix) = self.disc.cursor else { return };
-                let Some(room) = self.disc.rooms.get(ix) else {
-                    return;
-                };
-                let rid = room.rid.clone();
-                self.input
-                    .update(cx, |state, cx| state.set_value(rid, window, cx));
-                self.start_resolve(cx);
-            }
-            _ => {}
-        }
-    }
-
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        match self.screen {
-            Screen::Quality => self.start_resolve(cx),
-            Screen::Discover => self.load_current(cx),
-            _ => {}
-        }
-    }
-
-    fn load_more_action(&mut self, cx: &mut Context<Self>) {
-        match self.screen {
-            Screen::Quality => self.reprobe(cx),
-            Screen::Discover => self.load_more(cx),
-            _ => {}
-        }
-    }
-
-    fn sort_action(&mut self, cx: &mut Context<Self>) {
-        if self.screen == Screen::Discover {
-            self.toggle_sort(cx);
+    fn chrome_height(&self) -> f32 {
+        if self.dm_settings_open {
+            304.0
+        } else {
+            260.0
         }
     }
 
@@ -596,13 +752,15 @@ impl DyLive {
                         Button::new("nav-home")
                             .label("首页")
                             .when(self.screen == Screen::Home, |b| b.ghost())
-                            .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx))),
                     )
                     .child(
                         Button::new("nav-discover")
                             .label("找直播")
                             .when(self.screen == Screen::Discover, |b| b.ghost())
-                            .on_click(cx.listener(|this, _, _, cx| this.open_discover(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_discover(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("theme-toggle")
@@ -644,8 +802,11 @@ impl DyLive {
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let entries: Vec<Entry> = self.history.entries().to_vec();
-        let history_rows = entries.into_iter().enumerate().map(|(ix, entry)| {
+        let snap = self.state.page();
+        let history = snap.history();
+        let history_count = history.len();
+        let history_rows = history.into_iter().map(|entry| {
+            let ix = entry.ix;
             let rid = entry.rid.clone();
             let rid_for_click = rid.clone();
             let rid_for_input = rid.clone();
@@ -662,7 +823,7 @@ impl DyLive {
                     this.input.update(cx, |state, cx| {
                         state.set_value(rid_for_input.clone(), window, cx)
                     });
-                    this.start_resolve(cx);
+                    this.start_resolve(window, cx);
                 }))
                 .child(div().w_24().flex_shrink_0().font_medium().truncate().child(
                     if entry.nick.is_empty() {
@@ -719,17 +880,12 @@ impl DyLive {
                 h_flex()
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&self.input)))
-                    .child(
-                        Button::new("resolve")
-                            .primary()
-                            .label("解析")
-                            .on_click(cx.listener(|this, _, _, cx| this.start_resolve(cx))),
-                    )
-                    .child(
-                        Button::new("goto-discover")
-                            .label("找直播")
-                            .on_click(cx.listener(|this, _, _, cx| this.open_discover(cx))),
-                    ),
+                    .child(Button::new("resolve").primary().label("解析").on_click(
+                        cx.listener(|this, _, window, cx| this.start_resolve(window, cx)),
+                    ))
+                    .child(Button::new("goto-discover").label("找直播").on_click(
+                        cx.listener(|this, _, window, cx| this.open_discover(window, cx)),
+                    )),
             )
             .child(
                 v_flex()
@@ -745,7 +901,7 @@ impl DyLive {
                                 div()
                                     .text_sm()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(format!("{} 条", self.history.entries().len())),
+                                    .child(format!("{history_count} 条")),
                             ),
                     )
                     .child(
@@ -755,7 +911,7 @@ impl DyLive {
                             .min_h_0()
                             .gap_1()
                             .overflow_y_scroll()
-                            .when(self.history.is_empty(), |list| {
+                            .when(history_count == 0, |list| {
                                 list.child(
                                     div()
                                         .text_sm()
@@ -787,14 +943,14 @@ impl DyLive {
     }
 
     fn render_quality(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(room) = self.room.clone() else {
+        let snap = self.state.page();
+        let Some(room) = snap.room().cloned() else {
             return self.render_loading(cx);
         };
-        let probing = self.cands.iter().any(|c| !c.probe.done);
-        let selected = self.sel;
+        let probing = snap.probing();
 
-        let rows = self.cands.iter().enumerate().map(|(ix, cand)| {
-            let is_selected = ix == selected;
+        let rows = snap.quality_rows().into_iter().map(|row| {
+            let ix = row.ix;
             h_flex()
                 .id(("quality", ix))
                 .items_center()
@@ -802,7 +958,7 @@ impl DyLive {
                 .px_4()
                 .py_2()
                 .cursor_pointer()
-                .when(is_selected, |row| row.bg(cx.theme().primary.opacity(0.16)))
+                .when(row.selected, |r| r.bg(cx.theme().primary.opacity(0.16)))
                 .hover(|s| s.bg(cx.theme().accent))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sel = ix;
@@ -813,36 +969,24 @@ impl DyLive {
                         .w_24()
                         .flex_shrink_0()
                         .font_medium()
-                        .child(cand.display_name()),
+                        .child(row.quality),
                 )
-                .child(div().w_32().flex_shrink_0().child(if cand.res.is_empty() {
-                    "-".to_string()
-                } else if cand.fps > 0 {
-                    format!("{}@{}", cand.res, cand.fps)
-                } else {
-                    cand.res.clone()
-                }))
+                .child(div().w_32().flex_shrink_0().child(row.res))
                 .child(
                     div()
                         .w_16()
                         .flex_shrink_0()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(cand.proto.as_str()),
+                        .child(row.proto),
                 )
                 .child(
                     div()
                         .w_20()
                         .flex_shrink_0()
                         .text_sm()
-                        .when(cand.probe.ok(), |d| d.text_color(cx.theme().primary))
-                        .child(if !cand.probe.done {
-                            "探测中…".to_string()
-                        } else if cand.probe.ok() {
-                            format!("可用 {}", cand.probe.code)
-                        } else {
-                            format!("失败 {}", cand.probe.code)
-                        }),
+                        .when(row.ok, |d| d.text_color(cx.theme().primary))
+                        .child(row.conn),
                 )
                 .child(
                     div()
@@ -850,11 +994,7 @@ impl DyLive {
                         .flex_shrink_0()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(if cand.probe.done {
-                            format!("{} ms", cand.probe.ms)
-                        } else {
-                            "-".to_string()
-                        }),
+                        .child(row.latency),
                 )
         });
 
@@ -912,58 +1052,442 @@ impl DyLive {
                             } else {
                                 "播放（系统 mpv）"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| this.play_selected(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.play_selected(window, cx)),
+                            ),
                     )
                     .child(
                         Button::new("reprobe")
                             .label("重新测速")
-                            .on_click(cx.listener(|this, _, _, cx| this.reprobe(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.reprobe(window, cx))),
                     )
-                    .child(
-                        Button::new("reparse")
-                            .label("重新解析")
-                            .on_click(cx.listener(|this, _, _, cx| this.start_resolve(cx))),
-                    )
+                    .child(Button::new("reparse").label("重新解析").on_click(
+                        cx.listener(|this, _, window, cx| this.start_resolve(window, cx)),
+                    ))
                     .child(
                         Button::new("quality-back")
                             .label("返回")
-                            .on_click(cx.listener(|this, _, _, cx| this.go_home(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx))),
                     ),
             )
             .into_any_element()
     }
 
-    fn render_discover(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let selected_cat = self.disc.sel;
-        let selected_sub = self.disc.sub;
-        let is_game = discover::CATEGORIES[selected_cat].key == "4_103";
+    fn render_player(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (snapshot, title) = match self.player.as_ref() {
+            Some(player) => (player.snapshot(), player.title.clone()),
+            None => return self.render_loading(cx),
+        };
+        let frame = self.player_frame.clone();
+        let paused = snapshot.pause;
+        let ended = snapshot.ended || snapshot.error.is_some();
+        let volume = snapshot.volume;
 
-        let cats = discover::CATEGORIES.iter().enumerate().map(|(ix, cat)| {
-            Button::new(("cat", ix))
-                .label(cat.name)
-                .when(ix == selected_cat, |b| b.primary())
-                .on_click(cx.listener(move |this, _, _, cx| this.load_category(ix, cx)))
+        // 顶部/底部控件；用它算出视频可用的显示区域。
+        let chrome_height = self.chrome_height();
+        let viewport = window.viewport_size();
+        let avail_w = viewport.width.as_f32().max(120.0);
+        let avail_h = (viewport.height.as_f32() - chrome_height).max(120.0);
+
+        let (src_w, src_h) = (snapshot.width as f32, snapshot.height as f32);
+        let (disp_w, disp_h) = if src_w > 0.0 && src_h > 0.0 {
+            let scale = (avail_w / src_w).min(avail_h / src_h);
+            (src_w * scale, src_h * scale)
+        } else {
+            (avail_w, avail_h)
+        };
+        self.danmaku.set_viewport(disp_w, disp_h);
+        let visible = self.danmaku.visible();
+
+        let video: AnyElement = match frame {
+            Some(frame) => {
+                let cache = self.dm_cache.clone();
+                let font_size = px(self.danmaku_config.font_size);
+                let lane_height = px(self.danmaku_config.lane_height());
+                let overlay = canvas(
+                    move |_bounds, _window, _cx| (),
+                    move |bounds, _state, window, cx| {
+                        paint_items(&visible, &cache, bounds, font_size, lane_height, window, cx);
+                    },
+                );
+                div()
+                    .relative()
+                    .w(px(disp_w))
+                    .h(px(disp_h))
+                    .overflow_hidden()
+                    .child(img(frame).size_full().object_fit(ObjectFit::Fill))
+                    .child(
+                        overlay
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(disp_w))
+                            .h(px(disp_h)),
+                    )
+                    .into_any_element()
+            }
+            None => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child(if ended {
+                    "播放结束"
+                } else {
+                    "等待画面…"
+                })
+                .into_any_element(),
+        };
+
+        let dm_font = self.danmaku_config.font_size;
+        let dm_area = self.danmaku_config.area_ratio;
+        let dm_opacity = self.danmaku_config.opacity;
+        let dm_seconds = self.danmaku_config.duration_ms / 1000;
+        let dm_low = self.danmaku_config.max_per_sec <= 24;
+        let dm_settings = self.dm_settings_open.then(|| {
+            h_flex()
+                .id("dm-settings-row")
+                .items_center()
+                .gap_1()
+                .px_4()
+                .pb_2()
+                .text_sm()
+                .child(
+                    div()
+                        .mr_2()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("弹幕"),
+                )
+                .child(
+                    Button::new("dm-font-down")
+                        .xsmall()
+                        .label("字号-")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.danmaku_config.font_size =
+                                (this.danmaku_config.font_size - 2.0).clamp(14.0, 30.0);
+                            this.recreate_danmaku();
+                            cx.notify();
+                        })),
+                )
+                .child(div().w_8().text_center().child(format!("{dm_font:.0}")))
+                .child(
+                    Button::new("dm-font-up")
+                        .xsmall()
+                        .label("字号+")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.danmaku_config.font_size =
+                                (this.danmaku_config.font_size + 2.0).clamp(14.0, 30.0);
+                            this.recreate_danmaku();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("dm-area")
+                        .xsmall()
+                        .label(format!("区域 {:.0}%", dm_area * 100.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.danmaku_config.area_ratio =
+                                match (this.danmaku_config.area_ratio * 100.0) as u32 {
+                                    25 => 0.5,
+                                    50 => 0.75,
+                                    75 => 1.0,
+                                    _ => 0.25,
+                                };
+                            this.danmaku.set_config(this.danmaku_config.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("dm-opacity-down")
+                        .xsmall()
+                        .label("透明-")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.danmaku_config.opacity =
+                                (this.danmaku_config.opacity - 0.1).clamp(0.2, 1.0);
+                            this.danmaku.set_config(this.danmaku_config.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .w_10()
+                        .text_center()
+                        .child(format!("{:.0}%", dm_opacity * 100.0)),
+                )
+                .child(
+                    Button::new("dm-opacity-up")
+                        .xsmall()
+                        .label("透明+")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.danmaku_config.opacity =
+                                (this.danmaku_config.opacity + 0.1).clamp(0.2, 1.0);
+                            this.danmaku.set_config(this.danmaku_config.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("dm-duration-down")
+                        .xsmall()
+                        .label("时长-")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.danmaku_config.duration_ms = this
+                                .danmaku_config
+                                .duration_ms
+                                .saturating_sub(1000)
+                                .max(5_000);
+                            this.danmaku.set_config(this.danmaku_config.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(div().w_8().text_center().child(format!("{dm_seconds}s")))
+                .child(
+                    Button::new("dm-duration-up")
+                        .xsmall()
+                        .label("时长+")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.danmaku_config.duration_ms =
+                                (this.danmaku_config.duration_ms + 1000).min(20_000);
+                            this.danmaku.set_config(this.danmaku_config.clone());
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("dm-low-perf")
+                        .xsmall()
+                        .label(if dm_low { "低配 开" } else { "低配 关" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.danmaku_config.max_per_sec <= 24 {
+                                this.danmaku_config.max_per_sec = 60;
+                                this.danmaku_config.max_lanes = 0;
+                            } else {
+                                this.danmaku_config.max_per_sec = 24;
+                                this.danmaku_config.max_lanes = 12;
+                            }
+                            this.danmaku.set_config(this.danmaku_config.clone());
+                            cx.notify();
+                        })),
+                )
         });
 
-        let subs = is_game.then(|| {
-            let mut items: Vec<AnyElement> = Vec::new();
-            items.push(
-                Button::new("sub-all")
-                    .label("综合")
-                    .when(selected_sub == 0, |b| b.primary())
-                    .on_click(cx.listener(|this, _, _, cx| this.change_sub(0, cx)))
-                    .into_any_element(),
-            );
-            for (ix, sub) in discover::GAME_SUBS.iter().enumerate() {
-                let idx = ix + 1;
-                items.push(
-                    Button::new(("sub", ix))
-                        .label(sub.name)
-                        .when(idx == selected_sub, |b| b.primary())
-                        .on_click(cx.listener(move |this, _, _, cx| this.change_sub(idx, cx)))
-                        .into_any_element(),
-                );
-            }
+        let quality_buttons = self.cands.iter().enumerate().map(|(ix, cand)| {
+            let url = cand.url.clone();
+            let name = cand.display_name();
+            Button::new(("quality-switch", ix))
+                .small()
+                .label(cand.display_name())
+                .when(ix == self.sel, |button| button.primary())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.sel = ix;
+                    if let Some(player) = this.player.as_mut() {
+                        player.switch_url(url.clone());
+                    }
+                    this.status = format!("切换清晰度：{name}");
+                    cx.notify();
+                    this.resume_pump(window, cx);
+                }))
+        });
+
+        let online_text = self
+            .online
+            .map(|count| format!("在线 {count}"))
+            .unwrap_or_else(|| "在线 —".into());
+        let dm_status = self.dm_status.clone();
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().font_medium().truncate().child(title))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(format!("{online_text} · {dm_status}")),
+                            ),
+                    )
+                    .child(
+                        h_flex().items_center().gap_2().child(
+                            Button::new("player-back")
+                                .small()
+                                .label("返回清晰度")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.leave_player();
+                                    this.screen = Screen::Quality;
+                                    this.status = "选一档播放".into();
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(gpui_kit::black())
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(video),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("player-pause")
+                            .primary()
+                            .label(if paused { "继续" } else { "暂停" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(player) = this.player.as_ref() {
+                                    player.toggle_pause();
+                                    this.status = player.status_line();
+                                }
+                                cx.notify();
+                                this.resume_pump(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("player-vol-down")
+                            .small()
+                            .label("-10")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(player) = this.player.as_ref() {
+                                    player.adjust_volume(-10.0);
+                                    this.status = player.status_line();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w_24()
+                            .text_center()
+                            .text_sm()
+                            .child(format!("音量 {volume:.0}")),
+                    )
+                    .child(
+                        Button::new("player-vol-up")
+                            .small()
+                            .label("+10")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(player) = this.player.as_ref() {
+                                    player.adjust_volume(10.0);
+                                    this.status = player.status_line();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("player-mute")
+                            .small()
+                            .label(if snapshot.mute {
+                                "取消静音"
+                            } else {
+                                "静音"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(player) = this.player.as_ref() {
+                                    player.toggle_mute();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(Button::new("player-reload").small().label("重连").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            if let Some(player) = this.player.as_ref() {
+                                player.reload();
+                            }
+                            this.status = "重连中…".into();
+                            cx.notify();
+                            this.resume_pump(window, cx);
+                        }),
+                    ))
+                    .child(
+                        Button::new("player-fullscreen")
+                            .small()
+                            .label("全屏")
+                            .on_click(cx.listener(|_, _, window, _cx| {
+                                window.toggle_fullscreen();
+                            })),
+                    )
+                    .child(
+                        Button::new("dm-settings")
+                            .small()
+                            .label(if self.dm_settings_open {
+                                "收起弹幕设置"
+                            } else {
+                                "弹幕设置"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dm_settings_open = !this.dm_settings_open;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(dm_settings)
+            .child(
+                h_flex()
+                    .id("player-quality")
+                    .items_center()
+                    .gap_1()
+                    .px_4()
+                    .pb_2()
+                    .overflow_x_scroll()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .mr_2()
+                            .child("清晰度"),
+                    )
+                    .children(quality_buttons),
+            )
+            .into_any_element()
+    }
+
+    fn render_discover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let snap = self.state.page();
+
+        let cats = snap.categories().into_iter().map(|tab| {
+            let ix = tab.ix;
+            Button::new(("cat", ix))
+                .label(tab.name)
+                .when(tab.selected, |b| b.primary())
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.load_category(ix, window, cx)),
+                )
+        });
+
+        let subs = snap.game_subs().map(|tabs| {
+            let items: Vec<AnyElement> =
+                tabs.into_iter()
+                    .map(|tab| {
+                        let idx = tab.ix;
+                        Button::new(("sub", idx))
+                            .label(tab.name)
+                            .when(tab.selected, |b| b.primary())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.change_sub(idx, window, cx)
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
             h_flex()
                 .id("sub-tabs")
                 .gap_1()
@@ -974,9 +1498,9 @@ impl DyLive {
                 .into_any_element()
         });
 
-        let cursor = self.disc.cursor;
-        let rooms = self.disc.rooms.iter().enumerate().map(|(ix, room)| {
-            let rid = room.rid.clone();
+        let rooms = snap.discover_rows().into_iter().map(|row| {
+            let ix = row.ix;
+            let rid = row.rid.clone();
             h_flex()
                 .id(("room", ix))
                 .items_center()
@@ -984,14 +1508,12 @@ impl DyLive {
                 .px_4()
                 .py_2()
                 .cursor_pointer()
-                .when(cursor == Some(ix), |row| {
-                    row.bg(cx.theme().primary.opacity(0.16))
-                })
+                .when(row.selected, |r| r.bg(cx.theme().primary.opacity(0.16)))
                 .hover(|s| s.bg(cx.theme().accent))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.input
                         .update(cx, |state, cx| state.set_value(rid.clone(), window, cx));
-                    this.start_resolve(cx);
+                    this.start_resolve(window, cx);
                 }))
                 .child(
                     div()
@@ -1006,22 +1528,13 @@ impl DyLive {
                         .flex_1()
                         .min_w_0()
                         .gap_0p5()
-                        .child(
-                            div()
-                                .font_medium()
-                                .truncate()
-                                .child(if room.nick.is_empty() {
-                                    room.rid.clone()
-                                } else {
-                                    room.nick.clone()
-                                }),
-                        )
+                        .child(div().font_medium().truncate().child(row.nick))
                         .child(
                             div()
                                 .text_sm()
                                 .truncate()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(room.title.clone()),
+                                .child(row.title),
                         ),
                 )
                 .child(
@@ -1031,12 +1544,14 @@ impl DyLive {
                         .text_right()
                         .text_sm()
                         .text_color(cx.theme().muted_foreground)
-                        .child(room.online.clone()),
+                        .child(row.online),
                 )
                 .into_any_element()
         });
 
-        let label = self.current_partition().3;
+        let label = snap.discover_label();
+        let count = snap.discover_count_label();
+        let sort_label = snap.sort_label();
 
         v_flex()
             .flex_1()
@@ -1068,11 +1583,7 @@ impl DyLive {
                                 div()
                                     .text_sm()
                                     .text_color(cx.theme().muted_foreground)
-                                    .child(if self.disc.loading {
-                                        "加载中…".to_string()
-                                    } else {
-                                        format!("{} 个房间", self.disc.rooms.len())
-                                    }),
+                                    .child(count.clone()),
                             ),
                     )
                     .child(
@@ -1082,25 +1593,15 @@ impl DyLive {
                             .child(
                                 Button::new("sort")
                                     .small()
-                                    .label(if self.disc.sort_asc {
-                                        "人数 ↑"
-                                    } else {
-                                        "人数 ↓"
-                                    })
+                                    .label(sort_label.clone())
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sort(cx))),
                             )
-                            .child(
-                                Button::new("reload")
-                                    .small()
-                                    .label("刷新")
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_current(cx))),
-                            )
-                            .child(
-                                Button::new("more")
-                                    .small()
-                                    .label("下一批")
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_more(cx))),
-                            ),
+                            .child(Button::new("reload").small().label("刷新").on_click(
+                                cx.listener(|this, _, window, cx| this.load_current(window, cx)),
+                            ))
+                            .child(Button::new("more").small().label("下一批").on_click(
+                                cx.listener(|this, _, window, cx| this.load_more(window, cx)),
+                            )),
                     ),
             )
             .child(
@@ -1141,6 +1642,7 @@ impl Render for DyLive {
             Screen::Loading => self.render_loading(cx),
             Screen::Quality => self.render_quality(cx),
             Screen::Discover => self.render_discover(cx),
+            Screen::Player => self.render_player(window, cx),
         };
 
         v_flex()
@@ -1153,15 +1655,29 @@ impl Render for DyLive {
             })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .on_action(cx.listener(|this, _: &GoHomeAction, _, cx| this.go_home(cx)))
-            .on_action(cx.listener(|this, _: &OpenDiscoverAction, _, cx| this.open_discover(cx)))
+            .on_action(cx.listener(|this, _: &GoHomeAction, window, cx| this.go_home(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenDiscoverAction, window, cx| {
+                this.open_discover(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &MoveUpAction, _, cx| this.move_selection(-1, cx)))
             .on_action(cx.listener(|this, _: &MoveDownAction, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &ConfirmAction, window, cx| this.confirm(window, cx)))
-            .on_action(cx.listener(|this, _: &ReloadAction, _, cx| this.reload(cx)))
-            .on_action(cx.listener(|this, _: &LoadMoreAction, _, cx| this.load_more_action(cx)))
+            .on_action(cx.listener(|this, _: &ReloadAction, window, cx| this.reload(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &LoadMoreAction, window, cx| {
+                    this.load_more_action(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &SortAction, _, cx| this.sort_action(cx)))
-            .on_action(cx.listener(|this, _: &PlayAction, _, cx| this.play_selected(cx)))
+            .on_action(
+                cx.listener(|this, _: &PlayAction, window, cx| this.play_selected(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &DanmakuSettingsAction, _, cx| {
+                if this.screen == Screen::Player {
+                    this.dm_settings_open = !this.dm_settings_open;
+                    cx.notify();
+                }
+            }))
             .child(self.render_header(cx))
             .child(body)
             .child(self.render_status(cx))

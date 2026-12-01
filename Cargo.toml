@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/tui", "crates/gui"]
+members = ["crates/core", "crates/tui", "crates/gui", "crates/danmaku-engine"]
 resolver = "2"
 
 [workspace.package]
