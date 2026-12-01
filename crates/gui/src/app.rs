@@ -205,7 +205,7 @@ impl DyLive {
         };
         let danmaku = Engine::new(danmaku_config.clone());
 
-        Self {
+        let mut app = Self {
             input,
             focus_handle: cx.focus_handle(),
             focused_once: false,
@@ -226,7 +226,23 @@ impl DyLive {
             discover_task: None,
             play_task: None,
             _input_sub: input_sub,
+        };
+
+        // 冒烟测试入口：直接播放本地文件/直链，跳过网络解析。
+        if let Ok(url) = std::env::var("DY_LIVE_AUTOPLAY") {
+            match Player::new(url, "本地自动播放".into()) {
+                Ok(player) => {
+                    app.player = Some(player);
+                    app.screen = Screen::Player;
+                    app.status = "本地自动播放".into();
+                    window.focus(&app.focus_handle, cx);
+                    cx.on_next_frame(window, |this, window, cx| this.pump_frames(window, cx));
+                }
+                Err(err) => app.error = Some(format!("autoplay 失败: {err}")),
+            }
         }
+
+        app
     }
 
     // ---------------------------------------------------------------- 副作用执行

@@ -1523,6 +1523,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "rsmpv",
+ "serde_json",
 ]
 
 [[package]]

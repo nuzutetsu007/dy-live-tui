@@ -263,10 +263,16 @@ cargo run -p dy-live-tui -- --help
 cargo run -p dy-live-gui
 
 # 无头测试（不需要窗口）
-cargo test -p dy-live-gui --test user_sim   # 状态机 / 用户模拟
-cargo test -p danmaku-engine                # 弹幕轨道逻辑
+cargo test -p dy-live-gui --test user_sim      # 状态机 / 用户模拟
+cargo test -p danmaku-engine                   # 弹幕轨道逻辑
+cargo test -p dy-live-gui --test playback_probe # libmpv 软件渲染 → PPM
 ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc=size=640x360:rate=30 -t 3 -pix_fmt yuv420p -c:v libx264 /tmp/probe.mp4
-./target/debug/dy-live-gui --probe /tmp/probe.mp4 /tmp/probe.ppm   # 播放管线自检
+./target/debug/dy-live-gui --probe /tmp/probe.mp4 /tmp/probe.ppm   # 手动自检
+
+# 真实窗口冒烟（Wayland + niri + grim + wtype；无桌面自动跳过）
+scripts/gui-smoke.sh
+scripts/gui-smoke.sh --headless
+cargo test -p dy-live-gui --test gui_smoke -- --test-threads=1
 
 # 本地看参考文档
 python3 -m http.server -d refs/gpui-kit/0.12.0/html 8000
@@ -298,6 +304,8 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 
 - **CI**（`.github/workflows/ci.yml`）
   - `check`：安装 libmpv / Wayland / Vulkan 等依赖 → fmt → clippy `-D warnings` → `cargo test --all`
+    - `playback_probe` 在 CI 里真跑（解析本地 testsrc 视频）
+    - `gui_smoke` 检测不到 Wayland 时自动打印原因并跳过
   - `playback`：debug 构建 GUI → `ffmpeg testsrc` 生成 3 秒视频 → `--probe` 校验 640×360 帧 → `cargo build --release --locked`
   - 支持 `workflow_dispatch`；网络测试只在手动触发时跑，且 `continue-on-error`
 - **CD**（`.github/workflows/release.yml`）

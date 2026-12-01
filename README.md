@@ -53,16 +53,30 @@ cargo build --release -p dy-live-gui
 | 播放 | `Enter` | 暂停 / 继续 |
 | 播放 | `d` | 打开 / 收起弹幕设置 |
 
-### 无头测试（不需要窗口）
+### 测试
 
 ```bash
+# 一条命令：无头 +（有桌面时）真实窗口冒烟
+scripts/gui-smoke.sh
+scripts/gui-smoke.sh --headless   # CI / 无桌面：只跑无头部分
+
 # 状态机 / 用户模拟（48 个用例）
 cargo test -p dy-live-gui --test user_sim
 
 # 弹幕轨道逻辑（11 个用例）
 cargo test -p danmaku-engine
 
-# 播放管线：本地视频 → mpv 软件渲染 → 校验帧尺寸
+# 无头播放链路：libmpv → 软件渲染 → 校验 640x360 帧（CI 里也跑）
+cargo test -p dy-live-gui --test playback_probe
+
+# 真实窗口冒烟：自动启动 GUI、发按键、截图做像素断言
+# 需要 Wayland + niri + grim + wtype；无桌面时自动跳过
+cargo test -p dy-live-gui --test gui_smoke -- --test-threads=1
+```
+
+手动跑播放管线：
+
+```bash
 ffmpeg -hide_banner -loglevel error -y \
   -f lavfi -i testsrc=size=640x360:rate=30 -t 3 \
   -pix_fmt yuv420p -c:v libx264 /tmp/probe.mp4
