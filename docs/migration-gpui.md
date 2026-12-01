@@ -181,6 +181,22 @@ rsmpv::Mpv::builder()
 ```
 
 - 为什么不用零拷贝：GPUI 不暴露外部纹理导入；flick 是 fork GPUI/blade 才做到的，升级成本高。
+
+**硬解 ≠ 硬渲（重要，别混淆）：**
+
+| 环节 | 能不能硬件 | 说明 |
+| --- | --- | --- |
+| 解封装 / 解码 `hwdec` | ✅ | libmpv 原生支持 NVDEC / VAAPI / VideoToolbox；设 `hwdec=auto-safe` 即可 |
+| 视频输出 `vo` | ✅ | mpv 自己的 `vo=gpu-next` 要自己的窗口；嵌进别人 UI 时由宿主提供目标 |
+| 呈现到 GPUI | ❌（0.12.0） | GPUI 公开 API 只有 `paint_image(&RenderImage)`，`RenderImage` 只接受 CPU 字节；没有外部 GL/Vulkan 纹理导入 |
+
+rsmpv 的 render API 有两条路：
+- `new_software` / `render_software`：CPU 内存 RGBA/BGR0（第一版用这条）
+- `new_opengl` / `new_opengl_drm`：画进宿主的 GL FBO，VAAPI 可 dmabuf 零拷贝
+
+第二条卡在「最后一公里」：拿到 GL FBO 后，还要让 GPUI 把这张纹理合成上屏，而 GPUI 没有公开接口。
+所以不是 rsmpv 不能硬解，而是 GPUI 暂时不让外部 GPU 画面接进它的渲染树。
+第一版开 `hwdec=auto-safe` + 软件呈现（解码在 GPU、回读 CPU），用 M3 的 CPU/掉帧验收线决定要不要上零拷贝。
 - 软件帧成本：1080p ≈ 8.3 MB/帧，60fps ≈ 500 MB/s 拷贝 + 上传；用 M3 验收线兜底。
 - 回退：`DY_LIVE_MPV_MODE=external` 时走现在的 `Command::new("mpv")`。
 - 许可：动态链接 libmpv 没问题；`rsmpv` MIT/Apache，`rsmpv-sys` ISC，libmpv 本体 LGPL/GPL 由系统包决定。
