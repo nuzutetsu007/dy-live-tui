@@ -105,7 +105,21 @@ pub struct Player {
 
 impl Player {
     pub fn new(url: String, title: String) -> Result<Self, String> {
+        Self::build(url, title, false)
+    }
+
+    /// 无头自检用：禁用音频输出，避免 CI 没有声卡时初始化失败。
+    pub fn new_probe(url: String) -> Result<Self, String> {
+        Self::build(url, "probe".into(), true)
+    }
+
+    fn build(url: String, title: String, audio_null: bool) -> Result<Self, String> {
         let mut builder = Mpv::builder().map_err(|err| format!("创建 mpv 失败: {err}"))?;
+        if audio_null {
+            builder = builder
+                .set_property("ao", "null")
+                .map_err(|err| format!("设置 ao 失败: {err}"))?;
+        }
         for (name, value) in [
             ("vo", "libmpv"),
             ("hwdec", "auto-safe"),
@@ -366,7 +380,7 @@ fn drain_events(mpv: &Mpv, state: &Mutex<PlayerState>) {
 ///
 /// 用法：`dy-live-gui --probe <url|文件> [out.ppm]`
 pub fn probe(url: &str, out: &str) -> Result<(), String> {
-    let player = Player::new(url.to_string(), "probe".into())?;
+    let player = Player::new_probe(url.to_string())?;
     let deadline = std::time::Instant::now() + Duration::from_secs(25);
     loop {
         if let Some(image) = player.take_frame() {

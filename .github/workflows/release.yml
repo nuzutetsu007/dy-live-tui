@@ -6,8 +6,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "要发布的 tag（例如 v0.1.0，必须已存在）"
+        description: "要发布的 tag（例如 v0.5.0，必须已存在；仅测试构建时随便填）"
         required: true
+      publish:
+        description: "是否创建/更新 GitHub Release（'false' 只做构建测试）"
+        required: false
+        default: "true"
 
 permissions:
   contents: write
@@ -19,6 +23,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -43,38 +48,64 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: cargo build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: 安装 Linux 构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang \
+            libssl-dev libzstd-dev \
+            libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libasound2-dev \
+            libmpv-dev \
+            libvulkan-dev vulkan-tools
 
-      - name: 打包（unix）
-        if: runner.os != 'Windows'
+      - name: cargo build（TUI，所有平台）
+        run: cargo build --release --locked --target ${{ matrix.target }} -p dy-live-tui
+
+      - name: cargo build（GUI，仅 Linux）
+        if: runner.os == 'Linux'
+        run: cargo build --release --locked --target ${{ matrix.target }} -p dy-live-gui
+
+      - name: 打包（Linux：TUI + GUI）
+        if: runner.os == 'Linux'
         run: |
           cd target/${{ matrix.target }}/release
-          tar -czf "$GITHUB_WORKSPACE/dy-live-tui-${{ matrix.target }}.tar.gz" dy-live-tui
+          tar -czf "$GITHUB_WORKSPACE/dy-live-${{ matrix.target }}.tar.gz" dy-live-tui dy-live-gui
           cd "$GITHUB_WORKSPACE"
-          sha256sum "dy-live-tui-${{ matrix.target }}.tar.gz" > "dy-live-tui-${{ matrix.target }}.tar.gz.sha256"
+          sha256sum "dy-live-${{ matrix.target }}.tar.gz" > "dy-live-${{ matrix.target }}.tar.gz.sha256"
 
-      - name: 打包（windows）
+      - name: 打包（macOS：TUI）
+        if: runner.os == 'macOS'
+        run: |
+          cd target/${{ matrix.target }}/release
+          tar -czf "$GITHUB_WORKSPACE/dy-live-${{ matrix.target }}.tar.gz" dy-live-tui
+          cd "$GITHUB_WORKSPACE"
+          sha256sum "dy-live-${{ matrix.target }}.tar.gz" > "dy-live-${{ matrix.target }}.tar.gz.sha256"
+
+      - name: 打包（Windows：TUI）
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Compress-Archive -Path "target/${{ matrix.target }}/release/dy-live-tui.exe" `
-            -DestinationPath "dy-live-tui-${{ matrix.target }}.zip"
-          (Get-FileHash "dy-live-tui-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower() +
-            "  dy-live-tui-${{ matrix.target }}.zip" | Out-File -Encoding ascii `
-            "dy-live-tui-${{ matrix.target }}.zip.sha256"
+            -DestinationPath "dy-live-${{ matrix.target }}.zip"
+          (Get-FileHash "dy-live-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower() +
+            "  dy-live-${{ matrix.target }}.zip" | Out-File -Encoding ascii `
+            "dy-live-${{ matrix.target }}.zip.sha256"
 
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.target }}
           if-no-files-found: error
           path: |
-            dy-live-tui-${{ matrix.target }}.*
-            !dy-live-tui-${{ matrix.target }}.d
+            dy-live-${{ matrix.target }}.*
+            !dy-live-${{ matrix.target }}.d
 
   release:
     name: publish release
     needs: build
+    if: inputs.publish != 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write

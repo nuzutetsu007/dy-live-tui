@@ -13,6 +13,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -21,14 +24,29 @@ jobs:
   check:
     name: fmt + clippy + test
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
+
+      - name: 安装 Linux 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang \
+            libssl-dev libzstd-dev \
+            libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libasound2-dev \
+            libmpv-dev \
+            libvulkan-dev vulkan-tools
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -37,7 +55,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: cargo test
-        run: cargo test --all
+        run: cargo test --all --locked
 
       # 真实网络测试需要房间正在直播，CI 里不跑
       - name: 网络测试（可选，仅手动触发）
@@ -45,5 +63,51 @@ jobs:
         run: cargo test -- --ignored
         continue-on-error: true
 
+  playback:
+    name: headless playback + release build
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 Linux 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang ffmpeg \
+            libssl-dev libzstd-dev \
+            libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libasound2-dev \
+            libmpv-dev \
+            libvulkan-dev vulkan-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+
+      - name: 构建 GUI（debug）
+        run: cargo build -p dy-live-gui --locked
+
+      - name: 生成测试视频
+        run: |
+          ffmpeg -hide_banner -loglevel error -y \
+            -f lavfi -i testsrc=size=640x360:rate=30 -t 3 \
+            -pix_fmt yuv420p -c:v libx264 /tmp/probe.mp4
+
+      - name: 无头播放自检
+        run: ./target/debug/dy-live-gui --probe /tmp/probe.mp4 /tmp/probe.ppm
+
+      - name: 校验输出帧
+        run: |
+          python3 - <<'PY'
+          data = open('/tmp/probe.ppm', 'rb').read(32)
+          assert data.startswith(b'P6\n640 360\n255\n'), data
+          print('probe frame ok:', data.split(b'\n')[1].decode())
+          PY
+
       - name: cargo build --release
-        run: cargo build --release
+        run: cargo build --release --locked
