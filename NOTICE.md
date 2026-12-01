@@ -18,3 +18,17 @@
 
 PureLive: https://github.com/wzgrx/PureLive
 AGPL-3.0: https://www.gnu.org/licenses/agpl-3.0.html
+
+## 桌面端第三方依赖
+
+| 依赖 | 版本 | 许可 | 说明 |
+| --- | --- | --- | --- |
+| `gpui-kit` / `gpui-base` / `gpui-component` | `=0.12.0` | Apache-2.0 | GPUI Kit 官方组件库 |
+| `rsmpv` | `=0.2.1` | MIT OR Apache-2.0 | clean-room libmpv 绑定 |
+| `rsmpv-sys` | `=0.1.1` | ISC | 由 mpv client/render 头文件手写 |
+| `image` | `0.25` | MIT OR Apache-2.0 | 构造 `RenderImage` 帧 |
+| libmpv（系统库） | 2.6.x | GPL-2.0+，或 `-Dgpl=false` 时为 LGPL-2.1+ | 动态链接，不随仓库分发 |
+
+发布包不包含 libmpv 本体；运行时使用系统安装的 `libmpv.so.2`。
+如果发行版里的 libmpv 是 GPL 构建，再分发时需要同时满足其 GPL 条款。
+

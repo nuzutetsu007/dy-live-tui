@@ -290,3 +290,18 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 | 2026-12-01 | M2.5：GUI 状态机抽到 `state.rs`，新增 48 个用户模拟用例（`tests/user_sim.rs`） |
 | 2026-12-01 | M3：rsmpv 内嵌播放 + 软件帧 + 控制条 + 外部 mpv 回退 + `--probe` 无头自检 |
 | 2026-12-01 | M4：`danmaku-engine`（11 测试）+ GPUI canvas 弹幕 + 设置行 + 暂停冻结 |
+| 2026-12-01 | 版本 `0.5.0`；CI 全绿（check + 无头播放 + release 构建）；tag `v0.5.0-gpui` 存档 |
+
+---
+
+## 11. CI / CD
+
+- **CI**（`.github/workflows/ci.yml`）
+  - `check`：安装 libmpv / Wayland / Vulkan 等依赖 → fmt → clippy `-D warnings` → `cargo test --all`
+  - `playback`：debug 构建 GUI → `ffmpeg testsrc` 生成 3 秒视频 → `--probe` 校验 640×360 帧 → `cargo build --release --locked`
+  - 支持 `workflow_dispatch`；网络测试只在手动触发时跑，且 `continue-on-error`
+- **CD**（`.github/workflows/release.yml`）
+  - tag `v*` 或手动触发；Linux x86_64 / aarch64 打 **TUI + GUI**，macOS 只打 TUI
+  - 手动触发可传 `publish=false`，只验证构建、不创建 Release
+  - 产物命名 `dy-live-<target>.tar.gz` + `.sha256`，汇总到 `SHA256SUMS.txt`
+- **存档**：`v0.5.0-gpui` = GPUI Kit + 内嵌 libmpv + 弹幕的中间版本。

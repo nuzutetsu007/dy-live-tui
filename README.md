@@ -1,11 +1,75 @@
-# dy-live-tui
+# dy-live
 
 [![CI](https://github.com/nuzutetsu007/dy-live-tui/actions/workflows/ci.yml/badge.svg)](https://github.com/nuzutetsu007/dy-live-tui/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nuzutetsu007/dy-live-tui?display_name=tag)](https://github.com/nuzutetsu007/dy-live-tui/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-抖音直播间 → 带签名的直链 → 选清晰度 → 测连通 → 本地 mpv 播放。
-纯 Rust（`ureq` + `ratatui`），解析过程不调用 Python / curl / 任何外部脚本；只有最后的播放会 `spawn mpv`。
+抖音直播客户端：**GPUI Kit 原生桌面端 + 内嵌 libmpv + 实时弹幕**；同时保留终端 TUI。
+解析/签名/测速/找直播全部是纯 Rust，不调用 Python / curl / 浏览器。
+
+![桌面端播放页](docs/screenshot-player.webp)
+
+## 桌面端 `dy-live-gui`
+
+- **完整链路**：房间号或链接 → 8 档清晰度 → 连通/延迟 → 播放；找直播、历史、重试都保留。
+- **内嵌播放**：`rsmpv`（libmpv）软件渲染到 GPUI `RenderImage`，不弹外部窗口；`hwdec=auto-safe`。
+- **弹幕**：抖音 WebSocket 实时弹幕；轨道/追尾/排队/去重，canvas 自绘深色描边，暂停冻结。
+- **弹幕设置**：字号、透明度、显示区域、滚动时长、低配模式。
+- **回退**：`DY_LIVE_MPV_MODE=external` 或 libmpv 初始化失败时自动调用系统 mpv。
+- **暗色优先**：默认暗色，标题栏可切浅色。
+
+### 构建
+
+系统依赖（Debian / Ubuntu）：
+
+```bash
+sudo apt install build-essential pkg-config clang \
+  libssl-dev libzstd-dev libfontconfig-dev libfreetype-dev \
+  libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
+  libasound2-dev libmpv-dev libvulkan-dev
+```
+
+Rust ≥ 1.92：
+
+```bash
+cargo build --release -p dy-live-gui
+./target/release/dy-live-gui
+```
+
+### 按键
+
+| 页面 | 按键 | 作用 |
+| --- | --- | --- |
+| 输入 | `Enter` | 解析输入框里的房间号 / 链接 |
+| 任意 | `Tab` | 打开「找直播」 |
+| 任意 | `Esc` | 回首页（离开播放会停止播放器） |
+| 找直播 | `↑` `↓` | 选择房间 |
+| 找直播 | `Enter` | 解析选中房间 |
+| 找直播 | `r` / `Shift-R` | 下一批 / 从第 1 页重来 |
+| 找直播 | `s` | 在线人数升序 / 降序 |
+| 清晰度 | `↑` `↓` | 选择档位 |
+| 清晰度 | `Enter` / `p` | 内嵌播放 |
+| 清晰度 | `r` | 重新解析 |
+| 播放 | `Enter` | 暂停 / 继续 |
+| 播放 | `d` | 打开 / 收起弹幕设置 |
+
+### 无头测试（不需要窗口）
+
+```bash
+# 状态机 / 用户模拟（48 个用例）
+cargo test -p dy-live-gui --test user_sim
+
+# 弹幕轨道逻辑（11 个用例）
+cargo test -p danmaku-engine
+
+# 播放管线：本地视频 → mpv 软件渲染 → 校验帧尺寸
+ffmpeg -hide_banner -loglevel error -y \
+  -f lavfi -i testsrc=size=640x360:rate=30 -t 3 \
+  -pix_fmt yuv420p -c:v libx264 /tmp/probe.mp4
+./target/debug/dy-live-gui --probe /tmp/probe.mp4 /tmp/probe.ppm
+```
+
+## TUI（保留）
 
 ```
 ┌ dy-live TUI ────────────────────────────────────────────────┐
@@ -22,25 +86,24 @@
 └─────────────────────────────────────────────────────────────┘
 ```
 
-## 依赖
+### 依赖
 
-- Rust 1.75+（`cargo build --release`）
-- 播放需要 `mpv` 在 `PATH` 里（不装也能用 `--resolve` / `--dry-run`）
+- Rust ≥ 1.92（工作区统一；桌面端依赖 GPUI Kit）
+- TUI 播放需要 `mpv` 在 `PATH` 里（不装也能用 `--resolve` / `--dry-run`）
 
-## 构建 & 安装
+### 构建 & 安装
 
-直接下预编译二进制（推荐）：
+直接下预编译包（推荐）：
 
 ```bash
-# Linux x86_64
-curl -L https://github.com/nuzutetsu007/dy-live-tui/releases/latest/download/dy-live-tui-x86_64-unknown-linux-gnu.tar.gz \
+# Linux x86_64（包含 dy-live-gui + dy-live-tui）
+curl -L https://github.com/nuzutetsu007/dy-live-tui/releases/latest/download/dy-live-x86_64-unknown-linux-gnu.tar.gz \
   | tar xz
-install -m755 dy-live-tui ~/.local/bin/
+install -m755 dy-live-gui dy-live-tui ~/.local/bin/
 
 # 其它平台把文件名换成：
-#   dy-live-tui-aarch64-unknown-linux-gnu.tar.gz
-#   dy-live-tui-aarch64-apple-darwin.tar.gz
-#   dy-live-tui-x86_64-pc-windows-msvc.zip
+#   dy-live-aarch64-unknown-linux-gnu.tar.gz   （GUI + TUI）
+#   dy-live-aarch64-apple-darwin.tar.gz        （仅 TUI）
 ```
 
 每个包旁边都有对应的 `.sha256`，`SHA256SUMS.txt` 里是全部。
@@ -50,11 +113,12 @@ install -m755 dy-live-tui ~/.local/bin/
 ```bash
 git clone https://github.com/nuzutetsu007/dy-live-tui
 cd dy-live-tui
-cargo build --release
+cargo build --release -p dy-live-gui -p dy-live-tui
+ln -sf "$PWD/target/release/dy-live-gui" ~/.local/bin/dy-live-gui
 ln -sf "$PWD/target/release/dy-live-tui" ~/.local/bin/dy-live-tui
 ```
 
-## 用法
+### 用法
 
 ```bash
 dy-live-tui                          # 打开输入页
@@ -75,7 +139,7 @@ dy-live-tui --no-danmaku 456497901213      # 播放时不显示弹幕叠加层
 mpv "$(cat ~/.cache/dy-live-tui/last-url)"
 ```
 
-## 按键
+### 按键
 
 | 页面 | 按键 | 作用 |
 | --- | --- | --- |
@@ -112,7 +176,7 @@ mpv "$(cat ~/.cache/dy-live-tui/last-url)"
 
 支持括号粘贴（bracketed paste），链接里带 `?enter_from=...` 也能识别。
 
-## 找直播
+### 找直播
 
 输入页按 `Tab` 进分区页，按抖音直播的 8 个一级分区列出**正在直播**的房间
 （纯文本：主播 / 标题 / 在线人数，没有封面和头像）。`Esc` 回输入页。
@@ -141,7 +205,7 @@ mpv "$(cat ~/.cache/dy-live-tui/last-url)"
 - 切换分区太快时，过期分区的响应会被丢弃，不会覆盖当前列表。
 - 选中按 `Enter` 直接复用单房间解析链路：房间号 → 带签名直链 → 探测 → mpv。
 
-## 历史记录
+### 历史记录
 
 只记录**用 mpv 成功打开过**（退出码 0）的直播间，保存在
 `~/.cache/dy-live-tui/history.tsv`，最近 12 条，同房间自动去重并挪到最前。
@@ -170,7 +234,7 @@ mpv "$(cat ~/.cache/dy-live-tui/last-url)"
 
 清空历史：`rm ~/.cache/dy-live-tui/history.tsv`。
 
-## 弹幕
+### 弹幕
 
 播放时默认在视频上挂一个弹幕叠加层（`--no-danmaku` 关闭）：
 
@@ -217,7 +281,7 @@ room_id=7710939914103540523  user_unique_id=7477938403527409968  运行 30 秒
    有输出就说明弹幕在发，只是画面里没看见（检查 mpv 版本 / 是否被 `--osd-level=0` 关掉）。
 3. 房间已经下播或没有 `id_str` 时不会挂弹幕，用 `--danmaku-probe <房间号>` 单独确认。
 
-## 原理
+### 原理
 
 1. `GET https://live.douyin.com/<rid>`，顺手拿 `ttwid` cookie（可选，拿不到也继续）。
 2. `GET https://live.douyin.com/webcast/room/web/enter/?...&web_rid=<rid>`
@@ -242,14 +306,14 @@ http://pull-hls-e13.douyincdn.com/third/stream-<stream_id>_uhd.m3u8
 
 `expire` 一般 12 小时左右；主播重开播会换 stream key，旧链接失效——所以播放前尽量一次选好，过期就按 `r` 重新解析。
 
-## 开发
+### 开发
 
 项目按测试驱动开发（TDD）：先写会失败的测试，再实现，最后跑 `cargo fmt`、
 `cargo clippy --release -- -D warnings`、`cargo test`。
 单测完全离线；需要网络的集成测试用 `cargo test -- --ignored`（见下方「测试」），
 当前为 **88 passed / 3 ignored**。
 
-## 测试
+### 测试
 
 ```bash
 cargo test                  # 离线单测：房间号解析、探测状态判定、发现页解析/缓存、历史增删、TestBackend 渲染、弹幕签名/解码
@@ -265,7 +329,7 @@ cargo build
 cat ~/.cache/dy-live-tui/last-url
 ```
 
-## 已知限制
+### 已知限制
 
 - **编码只有 H.264**：`stream_url.extra` 里 `h265_enable` / `bytevc1_enable` 都是 false，
   `options.qualities[].v_codec` 全是 `264`；换 `support_h265=1` / `v_codec=265` 也不会变。
