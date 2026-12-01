@@ -4,7 +4,7 @@
 >
 > 最后更新：2026-12-01
 > 当前分支：`feat/gpui-mpv`（从 `master` 的 `v0.4.0-tui` 切出）
-> 当前阶段：**M1（workspace 拆分）进行中**
+> 当前阶段：**M2 已完成**，下一步 **M3（rsmpv 内嵌播放）**
 
 ---
 
@@ -111,15 +111,19 @@ docs/migration-gpui.md         # 本文档
 - [x] `cargo build` / `cargo test --all` / `fmt` / `clippy -D warnings` 全绿
 - 验收：`cargo run -p dy-live-tui` 行为与 `v0.4.0-tui` 一致（二进制名不变）。
 
-### M2 GPUI Kit 外壳
-- [ ] `crates/gui`，依赖 `gpui-kit = "=0.12.0"`
-- [ ] 启动配方：`gpui_kit::application().with_assets(...).run` → `gpui_kit::init(cx)` → `gpui_kit::open_window`（挂 `Root`）
-- [ ] 路由：Home / Resolve / Discover / Player / Settings
-- [ ] Home：`Input` + `Button` + 历史 `List`
-- [ ] Resolve：`Table` 或自定义 `List`，列 = 质量/分辨率/协议/连通/延迟/直链；快捷键 `Enter/f/p/r`
-- [ ] 历史多选 + `AlertDialog` 删除
-- [ ] 错误用 `Notification`
-- 验收：Wayland 实机打开窗口、三个页面可交互、截图留档。
+### M2 GPUI Kit 外壳 ✅ 已完成（Player 页留给 M3）
+- [x] `crates/gui`，依赖 `gpui-kit = "=0.12.0"`
+- [x] 启动配方：`gpui_kit::application().with_assets(...).run` → `gpui_kit::init(cx)` → `gpui_kit::open_window`（挂 `Root`）
+- [x] 路由：Home / Loading / Resolve / Discover（Player 在 M3，Settings 在 M5）
+- [x] Home：`Input` + `Button` + 历史列表（可点击打开、单条删除）
+- [x] Resolve：自定义表格，列 = 档位/分辨率/协议/连通/延迟；点击选择
+- [x] Discover：分区按钮 + 游戏子分区 + 房间列表 + 排序/刷新/下一批
+- [x] 默认暗色模式 + 标题栏「浅色/暗色」切换
+- [x] 键盘：Tab 找直播、Esc 返回、↑/↓ 选择、Enter 确认、r 下一批、Shift-R 重来、s 排序、p 播放
+- [x] 错误/状态走底部状态栏（Notification 留到 M6）
+- [ ] 历史多选 + `AlertDialog` 批量删除（单条删除已做，多选留到 M6）
+- 验收：Wayland 实机上三个页面可交互；真实直播解析出 8 档清晰度并完成测速。
+- 说明：播放暂时调用系统 `mpv` 进程（M3 换成 rsmpv 内嵌）。
 
 ### M3 libmpv 播放（rsmpv）
 - [ ] `rsmpv` 创建 handle，配置 `vo=libmpv`、`ao`、直播 cache、`--no-config` 策略
@@ -260,3 +264,4 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 | 2026-12-01 | 下载 gpui-kit 0.12.0 全站 388 页 + llms-full；抓 DTV/flick/rsmpv 参考 |
 | 2026-12-01 | M1：文件搬入 `crates/core`、`crates/tui`，workspace 编译/测试全绿 |
 | 2026-12-01 | 新增本文档 + `refs/` gitignore + 参考文档 VERSION 记录 |
+| 2026-12-01 | M2：`crates/gui`（GPUI Kit 0.12.0）Home/Resolve/Discover 跑通，默认暗色，实机验证解析与测速 |

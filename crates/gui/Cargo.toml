@@ -1,0 +1,16 @@
+[package]
+name = "dy-live-gui"
+description = "抖音直播 GPUI Kit 客户端（libmpv 内嵌播放 + 弹幕）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dy-live-gui"
+path = "src/main.rs"
+
+[dependencies]
+dy-live-core = { path = "../core" }
+# 精确锁版本：GPUI Kit 迭代很快，升级必须单独验证
+gpui-kit = "=0.12.0"
