@@ -174,7 +174,7 @@ docs/migration-gpui.md         # 本文档
 ### M6 收尾 ✅ 基本完成
 - [x] 功能对照表逐项打勾（输入/解析/测速/播放/历史/找直播/弹幕/快捷键）
 - [x] README 重写（GUI 为主，TUI 保留说明）
-- [x] release 流水线：workspace + GUI 系统依赖，`v0.5.0-gpui` 已产出 Linux/macOS 包
+- [x] release 流水线：workspace + GUI 系统依赖，`v0.5.0-gpui` / `v0.5.1-gpui` 已产出 Linux/macOS 包
 - [x] NOTICE/许可复核（core 仍含 AGPL 移植代码，已单独说明）
 - [x] 性能验收：release 1080p60 实测 ≈60% 单核，内存稳定（见 M3）
 - [x] 键盘控制对齐 TUI：j/k、g/G、h/l、`[`/`]`、x/Space、V、d/Del、f/p/r
@@ -313,6 +313,7 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 | 2026-12-01 | 版本 `0.5.0`；CI 全绿（check + 无头播放 + release 构建）；tag `v0.5.0-gpui` 存档 |
 | 2026-12-01 | 键盘控制对齐 TUI（vim）：历史导航 j/k/g/G/x/Space/V/d，找直播 h/l/`[`/`]`，清晰度 g/G/f/p/r，播放 Space/f |
 | 2026-12-01 | 线路探测改逐条异步回填；同档位 FLV 优先（core `sdk_candidates` 排序） |
+| 2026-12-01 | 版本 `0.5.1`；CI 全绿；tag `v0.5.1-gpui` 存档（vim 键位 + 异步测速 + FLV 优先） |
 
 ---
 
@@ -328,4 +329,6 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
   - tag `v*` 或手动触发；Linux x86_64 / aarch64 打 **TUI + GUI**，macOS 只打 TUI
   - 手动触发可传 `publish=false`，只验证构建、不创建 Release
   - 产物命名 `dy-live-<target>.tar.gz` + `.sha256`，汇总到 `SHA256SUMS.txt`
-- **存档**：`v0.5.0-gpui` = GPUI Kit + 内嵌 libmpv + 弹幕的中间版本。
+- **存档**：
+  - `v0.5.0-gpui` = GPUI Kit + 内嵌 libmpv + 弹幕的中间版本。
+  - `v0.5.1-gpui` = 键盘控制对齐 TUI（vim）+ 逐条异步测速 + 同档位 FLV 优先。
