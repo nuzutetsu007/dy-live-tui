@@ -1,0 +1,16 @@
+[package]
+name = "dy-live-core"
+description = "抖音直播间解析、找直播与弹幕协议（无 UI）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+ureq.workspace = true
+tungstenite.workspace = true
+flate2.workspace = true
+percent-encoding.workspace = true
+getrandom.workspace = true
+md-5.workspace = true

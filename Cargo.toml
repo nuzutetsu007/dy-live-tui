@@ -1,16 +1,17 @@
-[package]
-name = "dy-live-tui"
+[workspace]
+members = ["crates/core", "crates/tui"]
+resolver = "2"
+
+[workspace.package]
 version = "0.4.0"
 edition = "2021"
-description = "抖音直播间直链解析 TUI —— 选清晰度、测连通、交给本地 mpv 播放"
 license = "MIT"
+repository = "https://github.com/nuzutetsu007/dy-live-tui"
 
-[dependencies]
-ratatui = "0.29"
-crossterm = "0.28"
+[workspace.dependencies]
+# 核心解析 / 弹幕协议
 serde_json = "1"
 ureq = "2"
-# 弹幕：WebSocket（复用 ureq 已有的 rustls）+ gzip 帧 + 签名
 tungstenite = { version = "0.26", default-features = false, features = [
   "handshake",
   "rustls-tls-webpki-roots",
@@ -19,6 +20,9 @@ flate2 = "1"
 percent-encoding = "2"
 getrandom = "0.2"
 md-5 = "0.10"
+# TUI
+ratatui = "0.29"
+crossterm = "0.28"
 
 [profile.release]
 opt-level = 2

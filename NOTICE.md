@@ -5,11 +5,11 @@
 
 | 本仓库 | 来源（PureLive） |
 | --- | --- |
-| `src/danmaku/sign.rs` | `packages/live_core/lib/src/sites/douyin/douyin_sign.dart`（`danmakuSignature` / `xBogus` / RC4 / 字符表） |
-| `src/danmaku/pb.rs` | `packages/live_danmaku/lib/src/codec/protobuf.dart` |
-| `src/danmaku/protocol.rs` | `packages/live_danmaku/lib/src/sites/douyin.dart`（`DouyinDanmakuProtocol`） |
-| `src/danmaku/ws.rs` | `packages/live_danmaku/lib/src/sites/douyin.dart` + `socket_connection.dart`（重连 / 心跳策略） |
-| `tests/fixtures/douyin/` | `fixtures/douyin/danmaku/S13-vectors/`（测试向量） |
+| `crates/core/src/danmaku/sign.rs` | `packages/live_core/lib/src/sites/douyin/douyin_sign.dart`（`danmakuSignature` / `xBogus` / RC4 / 字符表） |
+| `crates/core/src/danmaku/pb.rs` | `packages/live_danmaku/lib/src/codec/protobuf.dart` |
+| `crates/core/src/danmaku/protocol.rs` | `packages/live_danmaku/lib/src/sites/douyin.dart`（`DouyinDanmakuProtocol`） |
+| `crates/core/src/danmaku/ws.rs` | `packages/live_danmaku/lib/src/sites/douyin.dart` + `socket_connection.dart`（重连 / 心跳策略） |
+| `crates/core/tests/fixtures/douyin/` | `fixtures/douyin/danmaku/S13-vectors/`（测试向量） |
 
 这些文件是 Dart 源码的逐位翻译，不是独立实现。按 AGPL-3.0 的要求，
 再分发包含它们的二进制或源码时，需要遵守 AGPL-3.0 的条款（提供对应源码、

@@ -1,7 +1,7 @@
-use crate::discover::{self, RoomCard};
-use crate::douyin::{self, Candidate, Probe, Room};
-use crate::history::History;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use dy_live_core::discover::{self, RoomCard};
+use dy_live_core::douyin::{self, Candidate, Probe, Room};
+use dy_live_core::history::History;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 
@@ -1110,7 +1110,7 @@ mod tests {
             app.msg
         );
 
-        let reloaded = crate::history::History::load_from(&path);
+        let reloaded = dy_live_core::history::History::load_from(&path);
         assert_eq!(reloaded.entries().len(), 1);
         assert_eq!(reloaded.entries()[0].rid, "111");
         let _ = std::fs::remove_file(&path);
@@ -1222,14 +1222,14 @@ mod tests {
         // 假装已经拉过一次，避免测试里真的发请求
         app.discover.loaded_key = Some("4_101".to_string());
         app.discover.rooms = vec![
-            crate::discover::RoomCard {
+            dy_live_core::discover::RoomCard {
                 rid: "40132179559".into(),
                 nick: "玫玫小张帝".into(),
                 title: "到美之声".into(),
                 online: "1万+".into(),
                 viewers: 10_000,
             },
-            crate::discover::RoomCard {
+            dy_live_core::discover::RoomCard {
                 rid: "544590831076".into(),
                 nick: "乱斗教授".into(),
                 title: "上分教学".into(),
@@ -1261,8 +1261,8 @@ mod tests {
         assert_eq!(app.discover.cursor, 0);
     }
 
-    fn card(rid: &str) -> crate::discover::RoomCard {
-        crate::discover::RoomCard {
+    fn card(rid: &str) -> dy_live_core::discover::RoomCard {
+        dy_live_core::discover::RoomCard {
             rid: rid.into(),
             nick: format!("主播{rid}"),
             title: String::new(),
@@ -1271,19 +1271,19 @@ mod tests {
         }
     }
 
-    fn card_v(rid: &str, viewers: u64) -> crate::discover::RoomCard {
-        crate::discover::RoomCard {
+    fn card_v(rid: &str, viewers: u64) -> dy_live_core::discover::RoomCard {
+        dy_live_core::discover::RoomCard {
             viewers,
             ..card(rid)
         }
     }
 
     fn page(
-        rooms: Vec<crate::discover::RoomCard>,
+        rooms: Vec<dy_live_core::discover::RoomCard>,
         next_offset: usize,
         exhausted: bool,
-    ) -> crate::discover::Page {
-        crate::discover::Page {
+    ) -> dy_live_core::discover::Page {
+        dy_live_core::discover::Page {
             rooms,
             next_offset,
             exhausted,
@@ -1459,7 +1459,7 @@ mod tests {
         assert_eq!(app.discover.sel, 1);
         assert_eq!(
             app.discover.loaded_key.as_deref(),
-            Some(crate::discover::CATEGORIES[1].key)
+            Some(dy_live_core::discover::CATEGORIES[1].key)
         );
         assert!(app.discover.loading, "切分区要发起请求");
     }

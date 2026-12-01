@@ -6,8 +6,8 @@
 //! 注意：overlay 的生命周期跟 IPC 连接绑定——连接断了 overlay 立刻消失，
 //! 所以连接要一直开着，直到 mpv 退出。
 
-use crate::danmaku::protocol::{self, Event};
-use crate::danmaku::ws::{self, Notice};
+use dy_live_core::danmaku::protocol::{self, Event};
+use dy_live_core::danmaku::ws::{self, Notice};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};

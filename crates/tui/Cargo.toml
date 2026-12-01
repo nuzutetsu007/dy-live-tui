@@ -1,0 +1,17 @@
+[package]
+name = "dy-live-tui"
+description = "抖音直播间直链解析 TUI —— 选清晰度、测连通、交给本地 mpv 播放"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "dy-live-tui"
+path = "src/main.rs"
+
+[dependencies]
+dy-live-core = { path = "../core" }
+ratatui.workspace = true
+crossterm.workspace = true
+serde_json.workspace = true

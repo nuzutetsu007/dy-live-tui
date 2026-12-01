@@ -1,5 +1,5 @@
 use crate::app::{App, Screen};
-use crate::discover;
+use dy_live_core::discover;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 
@@ -555,7 +555,7 @@ mod tests {
         let mut app = App::new(false, None);
         let path = std::env::temp_dir().join(format!("dy-ui-hist-{}.tsv", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut h = crate::history::History::load_from(&path);
+        let mut h = dy_live_core::history::History::load_from(&path);
         h.add("456497901213", "主播杨树", "全新3D僵尸毁灭工程");
         app.history = h;
         app.input = "456497901213".into();
@@ -578,7 +578,7 @@ mod tests {
         let mut app = App::new(false, None);
         let path = std::env::temp_dir().join(format!("dy-ui-hist-mark-{}.tsv", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut h = crate::history::History::load_from(&path);
+        let mut h = dy_live_core::history::History::load_from(&path);
         h.add("456497901213", "主播杨树", "全新3D僵尸毁灭工程");
         app.history = h;
         app.input = "456497901213".into();
@@ -597,7 +597,7 @@ mod tests {
         let mut app = App::new(false, None);
         let path = std::env::temp_dir().join(format!("dy-ui-hist-vim-{}.tsv", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut h = crate::history::History::load_from(&path);
+        let mut h = dy_live_core::history::History::load_from(&path);
         h.add("456497901213", "主播杨树", "全新3D僵尸毁灭工程");
         app.history = h;
         app.hist_sel = Some(0);
@@ -617,7 +617,7 @@ mod tests {
         let mut app = App::new(false, None);
         let path = std::env::temp_dir().join(format!("dy-ui-hist-many-{}.tsv", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let mut h = crate::history::History::load_from(&path);
+        let mut h = dy_live_core::history::History::load_from(&path);
         for i in 0..8 {
             h.add(
                 &format!("4564979012{}", 10 + i),
@@ -642,14 +642,14 @@ mod tests {
         app.screen = Screen::Discover;
         app.discover.loaded_key = Some("4_103".into());
         app.discover.rooms = vec![
-            crate::discover::RoomCard {
+            dy_live_core::discover::RoomCard {
                 rid: "40132179559".into(),
                 nick: "玫玫小张帝".into(),
                 title: "到美之声文化传媒大舞台了".into(),
                 online: "1万+".into(),
                 viewers: 10_000,
             },
-            crate::discover::RoomCard {
+            dy_live_core::discover::RoomCard {
                 rid: "544590831076".into(),
                 nick: "乱斗教授".into(),
                 title: "上分教学".into(),

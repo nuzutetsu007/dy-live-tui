@@ -1,9 +1,4 @@
-mod abogus;
 mod app;
-mod danmaku;
-mod discover;
-mod douyin;
-mod history;
 mod mpv;
 mod ui;
 
@@ -11,6 +6,7 @@ use app::{App, Screen};
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
+use dy_live_core::{danmaku, douyin, history};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::io::{self, stdout, Stdout};
