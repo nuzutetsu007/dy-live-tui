@@ -80,9 +80,19 @@ fn main() {
                 KeyBinding::new("s", app::SortAction, Some("Discover")),
                 KeyBinding::new("r", app::LoadMoreAction, Some("Discover")),
                 KeyBinding::new("shift-r", app::ReloadAction, Some("Discover")),
-                // 播放页：Space/Enter 暂停、d 弹幕设置、f 全屏、r 重连。
+                // 播放页（对齐 YouTube）：Space/K 暂停、J/L ±10s、←/→ ±5s、
+                // ↑/↓ 音量、M 静音、C 弹幕、F 全屏、D 设置、R 重连。
                 KeyBinding::new("space", app::ConfirmAction, Some("Player")),
                 KeyBinding::new("enter", app::ConfirmAction, Some("Player")),
+                KeyBinding::new("k", app::ConfirmAction, Some("Player")),
+                KeyBinding::new("j", app::SeekBackAction, Some("Player")),
+                KeyBinding::new("l", app::SeekForwardAction, Some("Player")),
+                KeyBinding::new("left", app::SeekBackSmallAction, Some("Player")),
+                KeyBinding::new("right", app::SeekForwardSmallAction, Some("Player")),
+                KeyBinding::new("up", app::VolumeUpAction, Some("Player")),
+                KeyBinding::new("down", app::VolumeDownAction, Some("Player")),
+                KeyBinding::new("m", app::MuteAction, Some("Player")),
+                KeyBinding::new("c", app::DanmakuToggleAction, Some("Player")),
                 KeyBinding::new("d", app::DanmakuSettingsAction, Some("Player")),
                 KeyBinding::new("f", app::FullscreenAction, Some("Player")),
                 KeyBinding::new("r", app::ReloadAction, Some("Player")),

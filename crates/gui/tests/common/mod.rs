@@ -115,6 +115,15 @@ impl Sim {
         self.press(Action::Confirm, "Enter");
     }
     pub fn escape(&mut self) {
+        // 对齐 app.rs：播放页 Esc 只回清晰度页，其它页面回首页。
+        if self.state.screen == Screen::Player {
+            let mut fx = Vec::new();
+            self.state.dispatch(Action::GoHome, &mut fx);
+            self.state.screen = Screen::Quality;
+            self.state.status = "选一档播放".into();
+            self.record("Esc（播放页 → 清晰度）", fx);
+            return;
+        }
         self.press(Action::GoHome, "Esc");
     }
     pub fn tab(&mut self) {
@@ -528,6 +537,10 @@ fn summarize(fx: &[Effect]) -> String {
             Effect::TogglePause => "TogglePause".to_string(),
             Effect::ReloadPlayer => "ReloadPlayer".to_string(),
             Effect::LeavePlayer => "LeavePlayer".to_string(),
+            Effect::SeekBy(seconds) => format!("SeekBy({seconds:+.0}s)"),
+            Effect::VolumeBy(delta) => format!("VolumeBy({delta:+.0})"),
+            Effect::ToggleMute => "ToggleMute".to_string(),
+            Effect::ToggleDanmaku => "ToggleDanmaku".to_string(),
             Effect::SetInput(s) => format!("SetInput({s})"),
             Effect::FocusInput => "FocusInput".to_string(),
             Effect::FocusRoot => "FocusRoot".to_string(),

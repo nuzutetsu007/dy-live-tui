@@ -5,10 +5,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::danmaku::{paint_items, DanmakuCache};
-use crate::player::Player;
+use crate::player::{fmt_time, Player};
 use danmaku_engine::{Config as DanmakuConfig, Engine, Item as DanmakuItem, Mode as DanmakuMode};
 use dy_live_core::danmaku as live_danmaku;
 use dy_live_core::discover;
@@ -16,12 +16,17 @@ use dy_live_core::douyin;
 use dy_live_core::history::{self, History};
 use dy_live_gui::state::{Action, AppState, Effect, Screen};
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+
+/// 覆盖层鼠标静止多久后自动隐藏（YouTube 大约 3 秒）。
+const CONTROLS_IDLE: Duration = Duration::from_millis(2600);
+/// 单击 / 双击判定的等待时间。
+const CLICK_DELAY: Duration = Duration::from_millis(280);
 
 actions!(
     dylive,
@@ -48,7 +53,15 @@ actions!(
         HistoryDeleteAction,
         EscapeAction,
         FullscreenAction,
-        DanmakuSettingsAction
+        DanmakuSettingsAction,
+        SeekBackAction,
+        SeekForwardAction,
+        SeekBackSmallAction,
+        SeekForwardSmallAction,
+        VolumeUpAction,
+        VolumeDownAction,
+        MuteAction,
+        DanmakuToggleAction
     ]
 );
 
@@ -79,6 +92,19 @@ pub struct DyLive {
     dm_status: String,
     online: Option<u64>,
     dm_settings_open: bool,
+    /// `c` 开关：关掉后不再绘制弹幕（引擎照常跟时钟走）。
+    dm_on: bool,
+
+    /// 播放页覆盖层（顶部标题 + 底部控制条）是否可见。
+    controls_visible: bool,
+    /// 覆盖层自动隐藏的截止时间。
+    controls_deadline: Option<Instant>,
+    top_hovered: bool,
+    bottom_hovered: bool,
+    /// 单击 / 双击消歧：每次点击自增，延迟任务发现代过期就放弃。
+    click_epoch: u64,
+    /// 进度条在窗口坐标系里的位置（`canvas` prepaint 时写入）。
+    seek_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
 
     resolve_task: Option<Task<()>>,
     /// 每条候选直链一个探测任务：谁先回来谁先填进列表，不再等整批。
@@ -138,6 +164,19 @@ fn chat_color(seed: &str) -> u32 {
     } else {
         PALETTE[(hash as usize / 10) % PALETTE.len()]
     }
+}
+
+/// 播放器覆盖层上的半透明按钮：白字、悬停微亮，不跟主题走。
+fn chrome_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
+    Button::new(id)
+        .small()
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .foreground(gpui_kit::white())
+                .hover(rgba(0xFFFFFF26).into())
+                .active(rgba(0xFFFFFF3D).into()),
+        )
+        .label(label)
 }
 
 impl DyLive {
@@ -205,6 +244,13 @@ impl DyLive {
             dm_status: String::new(),
             online: None,
             dm_settings_open: false,
+            dm_on: true,
+            controls_visible: true,
+            controls_deadline: None,
+            top_hovered: false,
+            bottom_hovered: false,
+            click_epoch: 0,
+            seek_bounds: Rc::new(RefCell::new(None)),
             resolve_task: None,
             probe_tasks: Vec::new(),
             discover_task: None,
@@ -219,6 +265,8 @@ impl DyLive {
                     app.player = Some(player);
                     app.screen = Screen::Player;
                     app.status = "本地自动播放".into();
+                    app.controls_visible = true;
+                    app.controls_deadline = Some(Instant::now() + CONTROLS_IDLE);
                     window.focus(&app.focus_handle, cx);
                     cx.on_next_frame(window, |this, window, cx| this.pump_frames(window, cx));
                 }
@@ -272,6 +320,7 @@ impl DyLive {
                         player.toggle_pause();
                         self.state.status = player.status_line();
                     }
+                    self.show_controls();
                     self.resume_pump(window, cx);
                 }
                 Effect::ReloadPlayer => {
@@ -279,7 +328,38 @@ impl DyLive {
                         player.reload();
                     }
                     self.state.status = "重连中…".into();
+                    self.show_controls();
                     self.resume_pump(window, cx);
+                }
+                Effect::SeekBy(seconds) => {
+                    if let Some(player) = self.player.as_ref() {
+                        player.seek_by(seconds);
+                        self.state.status = player.status_line();
+                    }
+                    self.show_controls();
+                }
+                Effect::VolumeBy(delta) => {
+                    if let Some(player) = self.player.as_ref() {
+                        player.adjust_volume(delta);
+                        self.state.status = player.status_line();
+                    }
+                    self.show_controls();
+                }
+                Effect::ToggleMute => {
+                    if let Some(player) = self.player.as_ref() {
+                        player.toggle_mute();
+                        self.state.status = player.status_line();
+                    }
+                    self.show_controls();
+                }
+                Effect::ToggleDanmaku => {
+                    self.dm_on = !self.dm_on;
+                    self.state.status = if self.dm_on {
+                        "弹幕已开启".into()
+                    } else {
+                        "弹幕已关闭".into()
+                    };
+                    self.show_controls();
                 }
             }
         }
@@ -377,7 +457,94 @@ impl DyLive {
     fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         let mut fx = Vec::new();
         self.state.dispatch(action, &mut fx);
+        if self.screen == Screen::Player {
+            self.show_controls();
+        }
         self.run(fx, window, cx);
+    }
+
+    // ---------------------------------------------------------------- 播放器覆盖层
+
+    /// 显示顶部 / 底部控制条，并从现在开始计时自动隐藏。
+    fn show_controls(&mut self) {
+        self.controls_visible = true;
+        self.controls_deadline = Some(Instant::now() + CONTROLS_IDLE);
+    }
+
+    /// 每帧检查一次：鼠标静止够久、没悬停在控制条上就隐藏覆盖层。
+    fn tick_controls(&mut self) {
+        if !self.controls_visible || self.top_hovered || self.bottom_hovered {
+            return;
+        }
+        if self.dm_settings_open {
+            return;
+        }
+        if self
+            .controls_deadline
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.controls_visible = false;
+            self.controls_deadline = None;
+        }
+    }
+
+    /// 单击/双击消歧后的播放暂停切换。
+    fn toggle_playback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(player) = self.player.as_ref() {
+            player.toggle_pause();
+            self.state.status = player.status_line();
+        }
+        self.show_controls();
+        cx.notify();
+        self.resume_pump(window, cx);
+    }
+
+    /// 视频区域按下鼠标：单击暂停/继续（延迟到双击判定之后），双击全屏。
+    fn on_video_press(&mut self, click_count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_controls();
+        self.click_epoch = self.click_epoch.wrapping_add(1);
+        let epoch = self.click_epoch;
+
+        if click_count >= 2 {
+            // 取消还在等待的单击：epoch 已经变了。
+            window.toggle_fullscreen();
+            self.controls_deadline = Some(Instant::now() + CONTROLS_IDLE);
+            cx.notify();
+            return;
+        }
+
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(CLICK_DELAY).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.click_epoch == epoch && this.screen == Screen::Player {
+                    this.toggle_playback(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 点进度条跳转；直播（没有 duration）直接忽略。
+    fn seek_from_pointer(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        self.show_controls();
+        let Some(player) = self.player.as_ref() else {
+            return;
+        };
+        if player.snapshot().duration <= 1.0 {
+            cx.notify();
+            return;
+        }
+        let Some(bounds) = *self.seek_bounds.borrow() else {
+            return;
+        };
+        let width = bounds.size.width.as_f32();
+        if width <= 0.0 {
+            return;
+        }
+        let fraction = ((x - bounds.origin.x).as_f32() / width).clamp(0.0, 1.0);
+        player.seek_to_fraction(fraction as f64);
+        self.state.status = player.status_line();
+        cx.notify();
     }
 
     fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,8 +555,22 @@ impl DyLive {
         self.act(Action::OpenDiscover, window, cx);
     }
 
-    /// Esc：输入页没在历史导航时退出程序，其它页面回首页。
+    /// Esc：全屏时先退全屏；播放页回清晰度页；首页退出程序，其它页面回首页。
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen == Screen::Player {
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+                self.show_controls();
+                cx.notify();
+                return;
+            }
+            self.leave_player(window);
+            self.screen = Screen::Quality;
+            self.error = None;
+            self.status = "选一档播放".into();
+            cx.notify();
+            return;
+        }
         if self.screen == Screen::Home && !self.hist_nav {
             cx.quit();
             return;
@@ -487,6 +668,11 @@ impl DyLive {
                     self.player_frame = None;
                     self.start_chat();
                     self.state.on_play_started(&quality);
+                    self.dm_settings_open = false;
+                    self.controls_visible = true;
+                    self.controls_deadline = Some(Instant::now() + CONTROLS_IDLE);
+                    self.top_hovered = false;
+                    self.bottom_hovered = false;
                     window.focus(&self.focus_handle, cx);
                     cx.notify();
                     cx.on_next_frame(window, |this, window, cx| this.pump_frames(window, cx));
@@ -546,6 +732,8 @@ impl DyLive {
             None => return,
         };
 
+        self.tick_controls();
+
         if let Some(frame) = frame {
             // 换帧时把上一帧从纹理图集里删掉，否则每一帧都会留一张纹理，
             // 1080p60 下大约每秒几十 MB。
@@ -571,10 +759,10 @@ impl DyLive {
         // 先按当前视频显示尺寸更新轨道，再推入新弹幕，避免用默认 1280 计算速度。
         let (src_w, src_h) = (snapshot.width as f32, snapshot.height as f32);
         if src_w > 0.0 && src_h > 0.0 {
-            let chrome_height = self.chrome_height();
+            // 播放页隐藏了顶栏 / 状态栏，视频区域就是整个窗口。
             let viewport = window.viewport_size();
             let avail_w = viewport.width.as_f32().max(120.0);
-            let avail_h = (viewport.height.as_f32() - chrome_height).max(120.0);
+            let avail_h = viewport.height.as_f32().max(120.0);
             let scale = (avail_w / src_w).min(avail_h / src_h);
             let disp_w = (src_w * scale).max(2.0);
             let disp_h = (src_h * scale).max(2.0);
@@ -613,6 +801,13 @@ impl DyLive {
         self.dm_seq = 0;
         self.online = None;
         self.dm_status.clear();
+        self.dm_settings_open = false;
+        self.controls_visible = true;
+        self.controls_deadline = None;
+        self.top_hovered = false;
+        self.bottom_hovered = false;
+        self.click_epoch = self.click_epoch.wrapping_add(1);
+        *self.seek_bounds.borrow_mut() = None;
     }
 
     // ---------------------------------------------------------------- 弹幕
@@ -751,14 +946,6 @@ impl DyLive {
     fn recreate_danmaku(&mut self) {
         self.danmaku = Engine::new(self.danmaku_config.clone());
         self.dm_clock_ms = 0.0;
-    }
-
-    fn chrome_height(&self) -> f32 {
-        if self.dm_settings_open {
-            304.0
-        } else {
-            260.0
-        }
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1154,12 +1341,13 @@ impl DyLive {
         let paused = snapshot.pause;
         let ended = snapshot.ended || snapshot.error.is_some();
         let volume = snapshot.volume;
+        let duration = snapshot.duration;
+        let time_pos = snapshot.time_pos;
 
-        // 顶部/底部控件；用它算出视频可用的显示区域。
-        let chrome_height = self.chrome_height();
+        // 播放页隐藏了顶栏 / 状态栏，视频就是整个窗口，控制条浮在画面上。
         let viewport = window.viewport_size();
         let avail_w = viewport.width.as_f32().max(120.0);
-        let avail_h = (viewport.height.as_f32() - chrome_height).max(120.0);
+        let avail_h = viewport.height.as_f32().max(120.0);
 
         let (src_w, src_h) = (snapshot.width as f32, snapshot.height as f32);
         let (disp_w, disp_h) = if src_w > 0.0 && src_h > 0.0 {
@@ -1172,7 +1360,11 @@ impl DyLive {
         if let Some(player) = self.player.as_ref() {
             player.set_display_size(disp_w, disp_h);
         }
-        let visible = self.danmaku.visible();
+        let visible = if self.dm_on {
+            self.danmaku.visible()
+        } else {
+            Vec::new()
+        };
 
         let video: AnyElement = match frame {
             Some(frame) => {
@@ -1219,130 +1411,6 @@ impl DyLive {
         let dm_opacity = self.danmaku_config.opacity;
         let dm_seconds = self.danmaku_config.duration_ms / 1000;
         let dm_low = self.danmaku_config.max_per_sec <= 24;
-        let dm_settings = self.dm_settings_open.then(|| {
-            h_flex()
-                .id("dm-settings-row")
-                .items_center()
-                .gap_1()
-                .px_4()
-                .pb_2()
-                .text_sm()
-                .child(
-                    div()
-                        .mr_2()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("弹幕"),
-                )
-                .child(
-                    Button::new("dm-font-down")
-                        .xsmall()
-                        .label("字号-")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.danmaku_config.font_size =
-                                (this.danmaku_config.font_size - 2.0).clamp(14.0, 30.0);
-                            this.recreate_danmaku();
-                            cx.notify();
-                        })),
-                )
-                .child(div().w_8().text_center().child(format!("{dm_font:.0}")))
-                .child(
-                    Button::new("dm-font-up")
-                        .xsmall()
-                        .label("字号+")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.danmaku_config.font_size =
-                                (this.danmaku_config.font_size + 2.0).clamp(14.0, 30.0);
-                            this.recreate_danmaku();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("dm-area")
-                        .xsmall()
-                        .label(format!("区域 {:.0}%", dm_area * 100.0))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.danmaku_config.area_ratio =
-                                match (this.danmaku_config.area_ratio * 100.0) as u32 {
-                                    25 => 0.5,
-                                    50 => 0.75,
-                                    75 => 1.0,
-                                    _ => 0.25,
-                                };
-                            this.danmaku.set_config(this.danmaku_config.clone());
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("dm-opacity-down")
-                        .xsmall()
-                        .label("透明-")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.danmaku_config.opacity =
-                                (this.danmaku_config.opacity - 0.1).clamp(0.2, 1.0);
-                            this.danmaku.set_config(this.danmaku_config.clone());
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .w_10()
-                        .text_center()
-                        .child(format!("{:.0}%", dm_opacity * 100.0)),
-                )
-                .child(
-                    Button::new("dm-opacity-up")
-                        .xsmall()
-                        .label("透明+")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.danmaku_config.opacity =
-                                (this.danmaku_config.opacity + 0.1).clamp(0.2, 1.0);
-                            this.danmaku.set_config(this.danmaku_config.clone());
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("dm-duration-down")
-                        .xsmall()
-                        .label("时长-")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.danmaku_config.duration_ms = this
-                                .danmaku_config
-                                .duration_ms
-                                .saturating_sub(1000)
-                                .max(5_000);
-                            this.danmaku.set_config(this.danmaku_config.clone());
-                            cx.notify();
-                        })),
-                )
-                .child(div().w_8().text_center().child(format!("{dm_seconds}s")))
-                .child(
-                    Button::new("dm-duration-up")
-                        .xsmall()
-                        .label("时长+")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.danmaku_config.duration_ms =
-                                (this.danmaku_config.duration_ms + 1000).min(20_000);
-                            this.danmaku.set_config(this.danmaku_config.clone());
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("dm-low-perf")
-                        .xsmall()
-                        .label(if dm_low { "低配 开" } else { "低配 关" })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.danmaku_config.max_per_sec <= 24 {
-                                this.danmaku_config.max_per_sec = 60;
-                                this.danmaku_config.max_lanes = 0;
-                            } else {
-                                this.danmaku_config.max_per_sec = 24;
-                                this.danmaku_config.max_lanes = 12;
-                            }
-                            this.danmaku.set_config(this.danmaku_config.clone());
-                            cx.notify();
-                        })),
-                )
-        });
 
         let quality_buttons = self.cands.iter().enumerate().map(|(ix, cand)| {
             let url = cand.url.clone();
@@ -1357,6 +1425,7 @@ impl DyLive {
                         player.switch_url(url.clone());
                     }
                     this.status = format!("切换清晰度：{name}");
+                    this.show_controls();
                     cx.notify();
                     this.resume_pump(window, cx);
                 }))
@@ -1366,181 +1435,519 @@ impl DyLive {
             .online
             .map(|count| format!("在线 {count}"))
             .unwrap_or_else(|| "在线 —".into());
-        let dm_status = self.dm_status.clone();
+        let quality_label = self
+            .cands
+            .get(self.sel)
+            .map(|cand| format!("画质 · {}", cand.display_name()))
+            .unwrap_or_else(|| "画质".into());
+        let live = !(duration.is_finite() && duration > 1.0);
+        let progress = if live {
+            1.0
+        } else {
+            (time_pos / duration).clamp(0.0, 1.0) as f32
+        };
+        let time_label = if live {
+            "直播".to_string()
+        } else {
+            format!("{} / {}", fmt_time(time_pos), fmt_time(duration))
+        };
+        let dm_state = if self.dm_on {
+            self.dm_status.clone()
+        } else {
+            "弹幕已关".into()
+        };
+        let info_line = format!("{} · {online_text} · {dm_state}", self.status);
+        let chrome = self.controls_visible || self.dm_settings_open;
 
-        v_flex()
-            .flex_1()
-            .min_h_0()
+        // 视频画面：铺满窗口、按比例居中；点击 / 双击交给 stage 处理。
+        let stage = div()
+            .id("player-stage")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if this.screen == Screen::Player {
+                        this.on_video_press(event.click_count, window, cx);
+                    }
+                }),
+            )
+            .child(video);
+
+        // 顶部：标题 + 在线 / 弹幕状态。悬停时保持可见。
+        let top = div()
+            .id("player-top")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .px_6()
+            .pt_3()
+            .pb_12()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x000000CC), 0.),
+                linear_color_stop(rgba(0x00000000), 1.),
+            ))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.top_hovered = *hovered;
+                if *hovered {
+                    this.show_controls();
+                }
+                cx.notify();
+            }))
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .text_color(gpui_kit::white())
+                    .child(div().text_lg().font_medium().truncate().child(title))
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(div().font_medium().truncate().child(title))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .truncate()
-                                    .child(format!("{online_text} · {dm_status}")),
-                            ),
-                    )
-                    .child(
-                        h_flex().items_center().gap_2().child(
-                            Button::new("player-back")
-                                .small()
-                                .label("返回清晰度")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.leave_player(window);
-                                    this.screen = Screen::Quality;
-                                    this.status = "选一档播放".into();
-                                    cx.notify();
-                                })),
-                        ),
+                        div()
+                            .text_sm()
+                            .text_color(rgba(0xFFFFFFB8))
+                            .truncate()
+                            .child(info_line),
                     ),
             )
             .child(
+                chrome_button("player-back", "返回", cx).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.leave_player(window);
+                        this.screen = Screen::Quality;
+                        this.status = "选一档播放".into();
+                        cx.notify();
+                    },
+                )),
+            );
+
+        // 进度条：直播满格红色；点播可点击跳转。
+        let seek_slot = self.seek_bounds.clone();
+        let track = div()
+            .id("player-seek")
+            .relative()
+            .h(px(14.))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.seek_from_pointer(event.position.x, cx);
+                }),
+            )
+            .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(gpui_kit::black())
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(video),
+                    .relative()
+                    .h(px(4.))
+                    .w_full()
+                    .rounded_md()
+                    .bg(rgba(0xFFFFFF33))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_md()
+                            .bg(if live {
+                                rgba(0xFF2D55FF).into()
+                            } else {
+                                gpui_kit::white()
+                            }),
+                    )
+                    .child(canvas(
+                        move |bounds, _window, _cx| {
+                            *seek_slot.borrow_mut() = Some(bounds);
+                        },
+                        |_bounds, _state, _window, _cx| (),
+                    )),
+            );
+
+        // 底部控制条
+        let controls = div()
+            .id("player-bottom")
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .px_6()
+            .pt_12()
+            .pb_3()
+            .bg(linear_gradient(
+                0.,
+                linear_color_stop(rgba(0x00000000), 0.),
+                linear_color_stop(rgba(0x000000CC), 1.),
+            ))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.bottom_hovered = *hovered;
+                if *hovered {
+                    this.show_controls();
+                }
+                cx.notify();
+            }))
+            .child(
+                h_flex().items_center().gap_2().child(track).child(
+                    div()
+                        .text_sm()
+                        .text_color(gpui_kit::white())
+                        .child(time_label),
+                ),
             )
             .child(
                 h_flex()
                     .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
+                    .gap_1()
+                    .pt_2()
                     .child(
-                        Button::new("player-pause")
-                            .primary()
-                            .label(if paused { "继续" } else { "暂停" })
+                        chrome_button("player-pause", if paused { "继续" } else { "暂停" }, cx)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if let Some(player) = this.player.as_ref() {
                                     player.toggle_pause();
                                     this.status = player.status_line();
                                 }
+                                this.show_controls();
                                 cx.notify();
                                 this.resume_pump(window, cx);
                             })),
                     )
                     .child(
-                        Button::new("player-vol-down")
-                            .small()
-                            .label("-10")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        chrome_button("player-back-10", "−10s", cx).on_click(cx.listener(
+                            |this, _, _, cx| {
                                 if let Some(player) = this.player.as_ref() {
-                                    player.adjust_volume(-10.0);
-                                    this.status = player.status_line();
+                                    player.seek_by(-10.0);
                                 }
+                                this.show_controls();
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        div()
-                            .w_24()
-                            .text_center()
-                            .text_sm()
-                            .child(format!("音量 {volume:.0}")),
-                    )
-                    .child(
-                        Button::new("player-vol-up")
-                            .small()
-                            .label("+10")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        chrome_button("player-fwd-10", "+10s", cx).on_click(cx.listener(
+                            |this, _, _, cx| {
                                 if let Some(player) = this.player.as_ref() {
-                                    player.adjust_volume(10.0);
-                                    this.status = player.status_line();
+                                    player.seek_by(10.0);
                                 }
+                                this.show_controls();
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        Button::new("player-mute")
-                            .small()
-                            .label(if snapshot.mute {
+                        chrome_button(
+                            "player-mute",
+                            if snapshot.mute {
                                 "取消静音"
                             } else {
                                 "静音"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(player) = this.player.as_ref() {
-                                    player.toggle_mute();
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(Button::new("player-reload").small().label("重连").on_click(
-                        cx.listener(|this, _, window, cx| {
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(player) = this.player.as_ref() {
-                                player.reload();
+                                player.toggle_mute();
+                                this.status = player.status_line();
                             }
-                            this.status = "重连中…".into();
+                            this.show_controls();
                             cx.notify();
-                            this.resume_pump(window, cx);
+                        })),
+                    )
+                    .child(
+                        chrome_button("player-vol-down", "音量-", cx).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(player) = this.player.as_ref() {
+                                    player.adjust_volume(-5.0);
+                                    this.status = player.status_line();
+                                }
+                                this.show_controls();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .text_center()
+                            .text_sm()
+                            .text_color(gpui_kit::white())
+                            .child(format!("音量 {volume:.0}")),
+                    )
+                    .child(
+                        chrome_button("player-vol-up", "音量+", cx).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                if let Some(player) = this.player.as_ref() {
+                                    player.adjust_volume(5.0);
+                                    this.status = player.status_line();
+                                }
+                                this.show_controls();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(div().flex_1())
+                    .child(chrome_button("player-quality", quality_label, cx).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.dm_settings_open = !this.dm_settings_open;
+                            this.show_controls();
+                            cx.notify();
                         }),
                     ))
                     .child(
-                        Button::new("player-fullscreen")
-                            .small()
-                            .label("全屏")
-                            .on_click(cx.listener(|_, _, window, _cx| {
-                                window.toggle_fullscreen();
-                            })),
-                    )
-                    .child(
-                        Button::new("dm-settings")
-                            .small()
-                            .label(if self.dm_settings_open {
-                                "收起弹幕设置"
+                        chrome_button(
+                            "player-dm",
+                            if self.dm_on {
+                                "弹幕 开"
                             } else {
-                                "弹幕设置"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dm_settings_open = !this.dm_settings_open;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .children(dm_settings)
-            .child(
-                div()
-                    .px_4()
-                    .pb_2()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Space/Enter 暂停 · d 弹幕设置 · f 全屏 · r 重连 · Esc 返回"),
-            )
-            .child(
-                h_flex()
-                    .id("player-quality")
-                    .items_center()
-                    .gap_1()
-                    .px_4()
-                    .pb_2()
-                    .overflow_x_scroll()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .mr_2()
-                            .child("清晰度"),
+                                "弹幕 关"
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dm_on = !this.dm_on;
+                            this.show_controls();
+                            cx.notify();
+                        })),
                     )
-                    .children(quality_buttons),
-            )
+                    .child(
+                        chrome_button("player-settings", "设置", cx).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.dm_settings_open = !this.dm_settings_open;
+                                this.show_controls();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        chrome_button("player-reload", "重连", cx).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                if let Some(player) = this.player.as_ref() {
+                                    player.reload();
+                                }
+                                this.status = "重连中…".into();
+                                this.show_controls();
+                                cx.notify();
+                                this.resume_pump(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        chrome_button(
+                            "player-fullscreen",
+                            if window.is_fullscreen() {
+                                "退出全屏"
+                            } else {
+                                "全屏"
+                            },
+                            cx,
+                        )
+                        .on_click(cx.listener(|_, _, window, _cx| {
+                            window.toggle_fullscreen();
+                        })),
+                    ),
+            );
+
+        // 画质 / 弹幕设置面板：浮在控制条上方，不占视频布局。
+        let dm_panel = self.dm_settings_open.then(|| {
+            v_flex()
+                .id("player-settings")
+                .absolute()
+                .right(px(24.))
+                .bottom(px(136.))
+                .w(px(480.))
+                .max_h(px(540.))
+                .overflow_y_scroll()
+                .gap_3()
+                .p_4()
+                .text_sm()
+                .bg(cx.theme().popover)
+                .text_color(cx.theme().popover_foreground)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded_lg()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().font_medium().child("清晰度 / 弹幕"))
+                        .child(
+                            Button::new("player-settings-close")
+                                .xsmall()
+                                .label("关闭")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dm_settings_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(h_flex().flex_wrap().gap_1().children(quality_buttons))
+                .child(div().h(px(1.)).w_full().bg(cx.theme().border))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().mr_1().child("字号"))
+                        .child(
+                            Button::new("dm-font-down")
+                                .xsmall()
+                                .label("−")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.danmaku_config.font_size =
+                                        (this.danmaku_config.font_size - 2.0).clamp(14.0, 30.0);
+                                    this.recreate_danmaku();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().w_6().text_center().child(format!("{dm_font:.0}")))
+                        .child(
+                            Button::new("dm-font-up")
+                                .xsmall()
+                                .label("+")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.danmaku_config.font_size =
+                                        (this.danmaku_config.font_size + 2.0).clamp(14.0, 30.0);
+                                    this.recreate_danmaku();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("dm-area")
+                                .xsmall()
+                                .label(format!("区域 {:.0}%", dm_area * 100.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.danmaku_config.area_ratio =
+                                        match (this.danmaku_config.area_ratio * 100.0) as u32 {
+                                            25 => 0.5,
+                                            50 => 0.75,
+                                            75 => 1.0,
+                                            _ => 0.25,
+                                        };
+                                    this.danmaku.set_config(this.danmaku_config.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("dm-opacity-down")
+                                .xsmall()
+                                .label("透明-")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.danmaku_config.opacity =
+                                        (this.danmaku_config.opacity - 0.1).clamp(0.2, 1.0);
+                                    this.danmaku.set_config(this.danmaku_config.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w_10()
+                                .text_center()
+                                .child(format!("{:.0}%", dm_opacity * 100.0)),
+                        )
+                        .child(
+                            Button::new("dm-opacity-up")
+                                .xsmall()
+                                .label("透明+")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.danmaku_config.opacity =
+                                        (this.danmaku_config.opacity + 0.1).clamp(0.2, 1.0);
+                                    this.danmaku.set_config(this.danmaku_config.clone());
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().mr_1().child("时长"))
+                        .child(
+                            Button::new("dm-duration-down")
+                                .xsmall()
+                                .label("−")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.danmaku_config.duration_ms = this
+                                        .danmaku_config
+                                        .duration_ms
+                                        .saturating_sub(1000)
+                                        .max(5_000);
+                                    this.danmaku.set_config(this.danmaku_config.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().w_8().text_center().child(format!("{dm_seconds}s")))
+                        .child(
+                            Button::new("dm-duration-up")
+                                .xsmall()
+                                .label("+")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.danmaku_config.duration_ms =
+                                        (this.danmaku_config.duration_ms + 1000).min(20_000);
+                                    this.danmaku.set_config(this.danmaku_config.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("dm-low-perf")
+                                .xsmall()
+                                .label(if dm_low { "低配 开" } else { "低配 关" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.danmaku_config.max_per_sec <= 24 {
+                                        this.danmaku_config.max_per_sec = 60;
+                                        this.danmaku_config.max_lanes = 0;
+                                    } else {
+                                        this.danmaku_config.max_per_sec = 24;
+                                        this.danmaku_config.max_lanes = 12;
+                                    }
+                                    this.danmaku.set_config(this.danmaku_config.clone());
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Space/K 暂停 · J/L ±10s · ←/→ ±5s · ↑/↓ 音量 · M 静音 · C 弹幕 · F 全屏 · Esc 返回"),
+                )
+                .into_any_element()
+        });
+
+        let mut layers: Vec<AnyElement> = Vec::new();
+        if chrome {
+            layers.push(top.into_any_element());
+            layers.push(controls.into_any_element());
+        }
+        if let Some(panel) = dm_panel {
+            layers.push(panel);
+        }
+
+        div()
+            .id("player-root")
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .overflow_hidden()
+            .bg(gpui_kit::black())
+            .on_mouse_move(cx.listener(|this, _event: &MouseMoveEvent, _, cx| {
+                if this.screen != Screen::Player {
+                    return;
+                }
+                if this.controls_visible {
+                    this.controls_deadline = Some(Instant::now() + CONTROLS_IDLE);
+                } else {
+                    this.show_controls();
+                    cx.notify();
+                }
+            }))
+            .child(stage)
+            .children(layers)
             .into_any_element()
     }
 
@@ -1844,18 +2251,49 @@ impl Render for DyLive {
             .on_action(cx.listener(|this, _: &HistoryDeleteAction, window, cx| {
                 this.act(Action::HistoryDelete, window, cx)
             }))
-            .on_action(cx.listener(|_, _: &FullscreenAction, window, _cx| {
+            .on_action(cx.listener(|this, _: &FullscreenAction, window, cx| {
                 window.toggle_fullscreen();
+                this.show_controls();
+                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &DanmakuSettingsAction, _, cx| {
                 if this.screen == Screen::Player {
                     this.dm_settings_open = !this.dm_settings_open;
+                    this.show_controls();
                     cx.notify();
                 }
             }))
-            .child(self.render_header(cx))
+            .on_action(cx.listener(|this, _: &SeekBackAction, window, cx| {
+                this.act(Action::SeekBack, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SeekForwardAction, window, cx| {
+                this.act(Action::SeekForward, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SeekBackSmallAction, window, cx| {
+                this.act(Action::SeekBackSmall, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SeekForwardSmallAction, window, cx| {
+                this.act(Action::SeekForwardSmall, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &VolumeUpAction, window, cx| {
+                this.act(Action::VolumeUp, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &VolumeDownAction, window, cx| {
+                this.act(Action::VolumeDown, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &MuteAction, window, cx| this.act(Action::Mute, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &DanmakuToggleAction, window, cx| {
+                this.act(Action::ToggleDanmaku, window, cx)
+            }))
+            .when(self.screen != Screen::Player, |this| {
+                this.child(self.render_header(cx))
+            })
             .child(body)
-            .child(self.render_status(cx))
+            .when(self.screen != Screen::Player, |this| {
+                this.child(self.render_status(cx))
+            })
     }
 }
 

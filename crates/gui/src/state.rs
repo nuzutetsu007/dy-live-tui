@@ -70,10 +70,26 @@ pub enum Action {
     HistoryMarkAll,
     /// `d` / Delete：删除标记行（没标记就删当前行）
     HistoryDelete,
+    /// 播放页 `j`：后退 10 秒
+    SeekBack,
+    /// 播放页 `l`：前进 10 秒
+    SeekForward,
+    /// 播放页 `←`：后退 5 秒
+    SeekBackSmall,
+    /// 播放页 `→`：前进 5 秒
+    SeekForwardSmall,
+    /// 播放页 `↑`：音量 +5
+    VolumeUp,
+    /// 播放页 `↓`：音量 -5
+    VolumeDown,
+    /// 播放页 `m`：静音 / 取消静音
+    Mute,
+    /// 播放页 `c`：开 / 关弹幕（不打开设置面板）
+    ToggleDanmaku,
 }
 
 /// 状态机要求视图层执行的副作用。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     /// 取消正在跑的解析任务（视图层 drop `Task`）
     CancelResolve,
@@ -111,6 +127,13 @@ pub enum Effect {
     TogglePause,
     ReloadPlayer,
     LeavePlayer,
+    /// 相对当前位置跳转（秒，负数后退）
+    SeekBy(f64),
+    /// 相对调整音量（0..130，正负）
+    VolumeBy(f64),
+    ToggleMute,
+    /// 开 / 关弹幕
+    ToggleDanmaku,
     /// 把房间号写进输入框
     SetInput(String),
     FocusInput,
@@ -248,6 +271,21 @@ impl AppState {
             Action::HistoryToggleMark => self.toggle_hist_mark(),
             Action::HistoryMarkAll => self.mark_all_history(),
             Action::HistoryDelete => self.delete_marked_history(fx),
+            Action::SeekBack => self.player_transport(Effect::SeekBy(-10.0), fx),
+            Action::SeekForward => self.player_transport(Effect::SeekBy(10.0), fx),
+            Action::SeekBackSmall => self.player_transport(Effect::SeekBy(-5.0), fx),
+            Action::SeekForwardSmall => self.player_transport(Effect::SeekBy(5.0), fx),
+            Action::VolumeUp => self.player_transport(Effect::VolumeBy(5.0), fx),
+            Action::VolumeDown => self.player_transport(Effect::VolumeBy(-5.0), fx),
+            Action::Mute => self.player_transport(Effect::ToggleMute, fx),
+            Action::ToggleDanmaku => self.player_transport(Effect::ToggleDanmaku, fx),
+        }
+    }
+
+    /// 只有播放页才吃播放器快捷键；其它页面按了也静默忽略。
+    fn player_transport(&mut self, effect: Effect, fx: &mut Vec<Effect>) {
+        if self.screen == Screen::Player {
+            fx.push(effect);
         }
     }
 

@@ -216,9 +216,9 @@ fn vim_history_keys_drive_the_real_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `d` 打开弹幕设置行 → 布局变化；`Esc` 回首页 → 视频消失。
+/// `d` 打开设置面板 → 布局变化；`Esc` 回清晰度页 → 视频消失。
 #[test]
-fn danmaku_panel_toggles_and_escape_leaves_player() {
+fn settings_panel_toggles_and_escape_leaves_player() {
     let envs = autoplay().unwrap_or_else(|e| {
         eprintln!("跳过：{e}");
         Vec::new()
@@ -248,9 +248,9 @@ fn danmaku_panel_toggles_and_escape_leaves_player() {
         common::desktop::assert_with_shot(
             app,
             video_colorful < 0.02,
-            &format!("回首页后视频区域还在（彩色占比 {video_colorful:.3}）"),
+            &format!("离开播放页后视频区域还在（彩色占比 {video_colorful:.3}）"),
         );
-        assert!(app.is_alive(), "回首页后进程退出了");
+        assert!(app.is_alive(), "离开播放页后进程退出了");
     })
     .unwrap_or_else(|e| panic!("{e}"));
 }

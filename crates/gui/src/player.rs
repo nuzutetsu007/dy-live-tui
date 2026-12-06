@@ -315,6 +315,21 @@ impl Player {
         let _ = self.mpv.set_property("volume", volume);
     }
 
+    /// 相对跳转（秒）。直播流 seek 可能无效，mpv 会直接忽略。
+    pub fn seek_by(&self, seconds: f64) {
+        let _ = self
+            .mpv
+            .command(&["seek", &format!("{seconds:.3}"), "relative"]);
+    }
+
+    /// 按媒体总时长百分比跳转（0..1）。
+    pub fn seek_to_fraction(&self, fraction: f64) {
+        let fraction = fraction.clamp(0.0, 1.0);
+        let _ = self
+            .mpv
+            .command(&["seek", &format!("{fraction:.4}"), "absolute-percent"]);
+    }
+
     pub fn reload(&self) {
         self.reset_state();
         let _ = self.mpv.command(&["loadfile", &self.url]);
@@ -352,7 +367,7 @@ impl Drop for Player {
     }
 }
 
-fn fmt_time(seconds: f64) -> String {
+pub fn fmt_time(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "00:00".into();
     }

@@ -927,19 +927,110 @@ fn every_action_keeps_selection_in_bounds() {
 }
 
 #[test]
-fn escape_from_player_goes_home_and_unloads() {
+fn escape_from_player_returns_to_quality_and_unloads() {
     let mut sim = on_quality();
     sim.enter();
     sim.embedded_play_starts();
     sim.want_screen(Screen::Player);
     sim.escape();
-    sim.want_screen(Screen::Home);
+    sim.want_screen(Screen::Quality);
     sim.want(
         sim.last_effects()
             .iter()
             .any(|e| matches!(e, Effect::LeavePlayer)),
         "离开播放页要卸载播放器",
     );
+    sim.finish();
+}
+
+#[test]
+fn player_transport_keys_emit_expected_effects() {
+    fn has(sim: &Sim, pred: impl Fn(&Effect) -> bool) -> bool {
+        sim.last_effects().iter().any(pred)
+    }
+
+    let mut sim = on_quality();
+    sim.enter();
+    sim.embedded_play_starts();
+
+    sim.press(Action::SeekBack, "j");
+    sim.want(
+        has(
+            &sim,
+            |e| matches!(e, Effect::SeekBy(s) if (*s + 10.0).abs() < 0.01),
+        ),
+        "播放页 j 应该后退 10 秒",
+    );
+    sim.press(Action::SeekForward, "l");
+    sim.want(
+        has(
+            &sim,
+            |e| matches!(e, Effect::SeekBy(s) if (*s - 10.0).abs() < 0.01),
+        ),
+        "播放页 l 应该前进 10 秒",
+    );
+    sim.press(Action::SeekBackSmall, "←");
+    sim.want(
+        has(
+            &sim,
+            |e| matches!(e, Effect::SeekBy(s) if (*s + 5.0).abs() < 0.01),
+        ),
+        "播放页 ← 应该后退 5 秒",
+    );
+    sim.press(Action::SeekForwardSmall, "→");
+    sim.want(
+        has(
+            &sim,
+            |e| matches!(e, Effect::SeekBy(s) if (*s - 5.0).abs() < 0.01),
+        ),
+        "播放页 → 应该前进 5 秒",
+    );
+    sim.press(Action::VolumeUp, "↑");
+    sim.want(
+        has(
+            &sim,
+            |e| matches!(e, Effect::VolumeBy(v) if (*v - 5.0).abs() < 0.01),
+        ),
+        "播放页 ↑ 应该提高音量",
+    );
+    sim.press(Action::VolumeDown, "↓");
+    sim.want(
+        has(
+            &sim,
+            |e| matches!(e, Effect::VolumeBy(v) if (*v + 5.0).abs() < 0.01),
+        ),
+        "播放页 ↓ 应该降低音量",
+    );
+    sim.press(Action::Mute, "m");
+    sim.want(
+        has(&sim, |e| matches!(e, Effect::ToggleMute)),
+        "播放页 m 应该静音",
+    );
+    sim.press(Action::ToggleDanmaku, "c");
+    sim.want(
+        has(&sim, |e| matches!(e, Effect::ToggleDanmaku)),
+        "播放页 c 应该开关弹幕",
+    );
+    sim.finish();
+}
+
+#[test]
+fn transport_keys_are_ignored_outside_player() {
+    let mut sim = Sim::new();
+    for action in [
+        Action::SeekBack,
+        Action::SeekForward,
+        Action::VolumeUp,
+        Action::VolumeDown,
+        Action::Mute,
+        Action::ToggleDanmaku,
+    ] {
+        sim.press(action, "播放器快捷键");
+        sim.want(
+            sim.last_effects().is_empty(),
+            "不在播放页时播放器快捷键应被忽略",
+        );
+    }
     sim.finish();
 }
 
