@@ -52,15 +52,15 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: cargo test
-        run: cargo test --all --locked
+        run: cargo test --workspace --locked
 
-      # 真实网络测试需要房间正在直播，CI 里不跑
+      # 真实网络测试；需要房间正在直播，CI 里不跑
       - name: 网络测试（可选，仅手动触发）
         if: github.event_name == 'workflow_dispatch'
-        run: cargo test -- --ignored
+        run: cargo test --workspace -- --ignored
         continue-on-error: true
 
   playback:
@@ -110,4 +110,4 @@ jobs:
           PY
 
       - name: cargo build --release
-        run: cargo build --release --locked
+        run: cargo build --release --workspace --locked

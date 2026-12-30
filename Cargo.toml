@@ -1,5 +1,18 @@
 [workspace]
-members = ["crates/core", "crates/tui", "crates/gui", "crates/danmaku-engine"]
+members = [
+  "crates/core",
+  "crates/tui",
+  "crates/gui",
+  "crates/danmaku-engine",
+]
+# 裸 `cargo test` / `cargo clippy` 默认不碰 gpui：它要真实桌面和 libmpv，
+# 本地跑会弹窗、抢焦点，而且和 TUI 的迭代无关。
+# CI 与发布用显式 `--workspace`（或 `-p dy-live-gui`）覆盖默认值。
+default-members = [
+  "crates/core",
+  "crates/tui",
+  "crates/danmaku-engine",
+]
 resolver = "2"
 
 [workspace.package]

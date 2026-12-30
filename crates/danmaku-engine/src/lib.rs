@@ -70,11 +70,14 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        // 对齐 B 站网页端的默认弹幕设置：字号「中」25px、滚动速度「正常」
+        // 8s、显示区域 50%（上半屏）。唯一不同的是不透明度取 50%——B 站默认
+        // 100% 会糊住画面，这里默认让弹幕更淡一点（用户可在设置里改）。
         Self {
-            font_size: 20.0,
-            opacity: 0.95,
+            font_size: 25.0,
+            opacity: 0.5,
             area_ratio: 0.5,
-            duration_ms: 9_000,
+            duration_ms: 8_000,
             lane_height_factor: 1.5,
             vertical_padding: 8.0,
             gap_px: 18.0,
@@ -222,6 +225,30 @@ impl Engine {
 
     pub fn lane_count(&self) -> usize {
         self.lanes.len()
+    }
+
+    /// 清空所有在屏 / 排队 / 去重记录，轨道保留。
+    ///
+    /// 切换直播间、重连弹幕后调用；`now` 之后的时钟照常推进。
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.queue.clear();
+        self.recent.clear();
+        self.seen = Seen::new(self.config.dedup_capacity.max(1));
+        for lane in &mut self.lanes {
+            lane.last = None;
+        }
+        self.fixed_top
+            .iter_mut()
+            .for_each(|t| *t = f64::NEG_INFINITY);
+        self.fixed_bottom
+            .iter_mut()
+            .for_each(|t| *t = f64::NEG_INFINITY);
+    }
+
+    /// 当前是否没有任何在屏弹幕（UI 用来省掉一次重绘）。
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     /// 更新画面尺寸（窗口缩放时调用）。
@@ -543,6 +570,7 @@ mod tests {
     #[test]
     fn fixed_lanes_occupy_until_expiry() {
         let mut engine = Engine::new(Config {
+            font_size: 20.0,
             area_ratio: 1.0,
             duration_ms: 10_000,
             max_per_sec: 0,
@@ -616,6 +644,24 @@ mod tests {
         let visible = engine.visible();
         assert_eq!(visible.len(), 1);
         assert!(visible[0].x < 1000.0);
+    }
+
+    #[test]
+    fn clear_drops_items_and_lanes() {
+        let mut engine = engine();
+        engine.set_viewport(1000.0, 30.0);
+        engine.push(item("a", Mode::Scroll), 0.0);
+        engine.push(item("b", Mode::Scroll), 0.0);
+        assert_eq!(engine.active_len(), 1);
+        assert_eq!(engine.queue_len(), 1);
+
+        engine.clear();
+        assert!(engine.is_empty());
+        assert_eq!(engine.queue_len(), 0);
+
+        // 同一 id 清空后可以重新进场，轨道也能立即复用。
+        engine.push(item("a", Mode::Scroll), 0.0);
+        assert_eq!(engine.active_len(), 1);
     }
 
     #[test]

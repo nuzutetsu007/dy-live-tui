@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/nuzutetsu007/dy-live-tui?display_name=tag)](https://github.com/nuzutetsu007/dy-live-tui/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-抖音直播客户端：**GPUI Kit 原生桌面端 + 内嵌 libmpv + 实时弹幕**；同时保留终端 TUI。
+抖音直播客户端：**GPUI Kit 桌面端 + 内嵌 libmpv + 实时弹幕**；同时保留终端 TUI。
 解析/签名/测速/找直播全部是纯 Rust，不调用 Python / curl / 浏览器。
 
 ![桌面端播放页](docs/screenshot-player.webp)
@@ -96,6 +96,10 @@ cargo test -p dy-live-gui --test gui_smoke -- --test-threads=1
 cargo build --release -p dy-live-gui
 scripts/perf-gui.sh
 ```
+
+本地裸 `cargo test` / `cargo clippy` 不会构建 `crates/gui`（workspace 的
+`default-members` 不含 GPUI），不会弹出真实窗口；要手动覆盖用 `--workspace` 或
+`-p dy-live-gui`。
 
 手动跑播放管线：
 

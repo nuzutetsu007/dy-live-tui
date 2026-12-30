@@ -16,10 +16,15 @@
 ## 常用命令
 
 ```bash
-# CI 同款顺序：fmt -> clippy -> test
-cargo fmt --all -- --check
+# 本地默认只覆盖 core / tui / danmaku-engine（Cargo.toml 的 default-members），
+# 不会构建或运行 gpui，避免弹真实窗口
 cargo clippy --all-targets -- -D warnings
-cargo test --all --locked
+cargo test
+
+# CI 同款顺序：fmt -> clippy -> test（显式 --workspace，包含 gpui）
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --locked
 
 # 单测 / 单用例
 cargo test -p dy-live-gui --test user_sim
