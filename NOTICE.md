@@ -23,7 +23,7 @@ AGPL-3.0: https://www.gnu.org/licenses/agpl-3.0.html
 
 | 依赖 | 版本 | 许可 | 说明 |
 | --- | --- | --- | --- |
-| `gpui-kit` / `gpui-base` / `gpui-component` | `=0.12.0` | Apache-2.0 | GPUI Kit 官方组件库 |
+| `gpui-kit` / `gpui-base` / `gpui-component` | `=1.2.0` | Apache-2.0 | GPUI Kit 官方组件库 |
 | `rsmpv` | `=0.2.1` | MIT OR Apache-2.0 | clean-room libmpv 绑定 |
 | `rsmpv-sys` | `=0.1.1` | ISC | 由 mpv client/render 头文件手写 |
 | `image` | `0.25` | MIT OR Apache-2.0 | 构造 `RenderImage` 帧 |

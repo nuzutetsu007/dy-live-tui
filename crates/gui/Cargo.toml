@@ -19,10 +19,10 @@ path = "src/main.rs"
 dy-live-core = { path = "../core" }
 danmaku-engine = { path = "../danmaku-engine" }
 # 精确锁版本：GPUI Kit 迭代很快，升级必须单独验证
-gpui-kit = "=0.12.0"
+gpui-kit = "=1.2.0"
 # libmpv 绑定（软件渲染 surface → GPUI RenderImage）
 rsmpv = { version = "=0.2.1", features = ["render"] }
-# 与 gpui-pre 0.3.15 相同的 image 版本，用来构造 RenderImage 的帧
+# 与官方 gpui 0.3.0 的 image ^0.25.1 对齐，用来构造 RenderImage 的帧
 image = { version = "0.25", default-features = false }
 
 [dev-dependencies]

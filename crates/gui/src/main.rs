@@ -8,7 +8,7 @@ mod danmaku;
 mod player;
 
 use app::DyLive;
-use gpui_kit::{AppContext as _, KeyBinding};
+use gpui_kit::{AppContext as _, KeyBinding, TaskExt as _};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -110,6 +110,6 @@ fn main() {
                 cx,
                 |window, cx| cx.new(|cx| DyLive::new(window, cx)),
             )
-            .expect("failed to open window");
+            .detach_and_log_err(cx);
         });
 }

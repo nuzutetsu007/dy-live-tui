@@ -26,8 +26,8 @@
 
 | 组件 | 版本 | 说明 |
 | --- | --- | --- |
-| `gpui-kit` | **`=0.12.0`**（2026-11-30） | 一周一版，必须精确锁，不跟着 `cargo update` 漂 |
-| 底层 GPUI | `gpui-pre =0.3.15` | 由 gpui-kit 0.12.0 精确锁定，不要单独声明 |
+| `gpui-kit` | **`=1.2.0`**（2026-12-28） | 1.x 已承诺 semver，仍精确锁，升级单独验证 |
+| 底层 GPUI | 官方 `gpui =0.3.0` | 由 gpui-kit 1.2.0 精确锁定，不要单独声明 |
 | Rust | **>= 1.92** | 本机 1.95；`oo7 0.6.0` 要求 1.92 |
 | `rsmpv` | **`0.2.1`** + `features = ["render"]` | clean-room 绑定；`rsmpv-sys` 默认 `pkg-config mpv` |
 | libmpv | 系统 2.6.0 | 最低支持 client API 1.108（mpv 0.33） |
@@ -53,7 +53,7 @@ crates/
   gui/                         # dy-live-gui：新增，GPUI Kit（M2 开始）
   danmaku-engine/              # 纯逻辑弹幕引擎（M4 开始）
 refs/                          # 本地参考文档，已 gitignore，不入库
-  gpui-kit/0.12.0/{html,llms.txt,llms-full.txt,urls.txt}
+  gpui-kit/1.2.0/{html,llms.txt,llms-full.txt,urls.txt}
   dtv/                         # 弹幕引擎源码参考（无 LICENSE，只读）
   flick/{playback.rs,video_frame_ui.rs}
   rsmpv/0.2.1/{README.md,docs.rs.html}
@@ -112,7 +112,7 @@ docs/migration-gpui.md         # 本文档
 - 验收：`cargo run -p dy-live-tui` 行为与 `v0.4.0-tui` 一致（二进制名不变）。
 
 ### M2 GPUI Kit 外壳 ✅ 已完成（Player 页留给 M3）
-- [x] `crates/gui`，依赖 `gpui-kit = "=0.12.0"`
+- [x] `crates/gui`，依赖 `gpui-kit = "=1.2.0"`（升级自 0.12.0）
 - [x] 启动配方：`gpui_kit::application().with_assets(...).run` → `gpui_kit::init(cx)` → `gpui_kit::open_window`（挂 `Root`）
 - [x] 路由：Home / Loading / Resolve / Discover（Player 在 M3，Settings 在 M5）
 - [x] Home：`Input` + `Button` + 历史列表（可点击打开、单条删除）
@@ -150,7 +150,7 @@ docs/migration-gpui.md         # 本文档
 - [x] 软件缩放改 bilinear（`scale/dscale/cscale` + `sws-fast`），省掉默认 lanczos 的开销
 - [x] release 实测（`scripts/perf-gui.sh`，多次 10–15s 采样）：1080×1920@60 单核 **46%–73%，典型 ≈60%**
 - [x] 内存稳定：连续播放 RSS ~540 MiB（mpv 直播 cache 占大头），不再随帧数线性增长
-- [ ] 真正的「单核 <20%」需要 GPU 零拷贝纹理导入；GPUI 0.12.0 只接受 CPU 字节，记为后续项
+- [ ] 真正的「单核 <20%」需要 GPU 零拷贝纹理导入；官方 GPUI 0.3.0 只接受 CPU 字节，记为后续项
 - 排查开关：`DY_LIVE_DEBUG_MPV=1` 打印 `hwdec-current` / 渲染分辨率（本机为 `nvdec-copy`）。
 
 ### M4 弹幕引擎 ✅ 已完成
@@ -216,7 +216,7 @@ rsmpv::Mpv::builder()
 | --- | --- | --- |
 | 解封装 / 解码 `hwdec` | ✅ | libmpv 原生支持 NVDEC / VAAPI / VideoToolbox；设 `hwdec=auto-safe` 即可 |
 | 视频输出 `vo` | ✅ | mpv 自己的 `vo=gpu-next` 要自己的窗口；嵌进别人 UI 时由宿主提供目标 |
-| 呈现到 GPUI | ❌（0.12.0） | GPUI 公开 API 只有 `paint_image(&RenderImage)`，`RenderImage` 只接受 CPU 字节；没有外部 GL/Vulkan 纹理导入 |
+| 呈现到 GPUI | ❌（GPUI 0.3.0） | GPUI 公开 API 只有 `paint_image(&RenderImage)`，`RenderImage` 只接受 CPU 字节；没有外部 GL/Vulkan 纹理导入 |
 
 rsmpv 的 render API 有两条路：
 - `new_software` / `render_software`：CPU 内存 RGBA/BGR0（第一版用这条）
@@ -246,7 +246,7 @@ rsmpv 的 render API 有两条路：
 
 ## 8. 风险
 
-1. GPUI Kit 迭代快 → 精确 pin，只用 0.12.0 文档里存在的 API；升级单独 PR。
+1. GPUI Kit 迭代快 → 精确 pin，只用当前锁定版本（1.2.0）文档里存在的 API；升级单独 PR。
 2. Wayland + 软件帧 CPU → 验收线 + 降采样开关。
 3. GPUI 文本无 stroke、中文字体 fallback → 自绘描边 + 显式字体配置，需实机调。
 4. `rsmpv` 较新（0.2.1）→ 只依赖 client/render 两个稳定 API；出问题退回手写 FFI，上层不变。
@@ -287,11 +287,11 @@ cargo build --release -p dy-live-gui
 scripts/perf-gui.sh
 
 # 本地看参考文档
-python3 -m http.server -d refs/gpui-kit/0.12.0/html 8000
+python3 -m http.server -d refs/gpui-kit/1.2.0/html 8000
 # 然后打开 http://localhost:8000/docs/getting-started.html
 
 # 重新抓 gpui-kit 文档（版本变了再改版本号）
-curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#</\?loc>##g' > refs/gpui-kit/0.12.0/urls.txt
+curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#</\?loc>##g' > refs/gpui-kit/1.2.0/urls.txt
 ```
 
 ---
@@ -308,6 +308,7 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 | 2026-12-01 | M2.5：GUI 状态机抽到 `state.rs`，新增 48 个用户模拟用例（`tests/user_sim.rs`） |
 | 2026-12-01 | M3：rsmpv 内嵌播放 + 软件帧 + 控制条 + 外部 mpv 回退 + `--probe` 无头自检 |
 | 2026-12-01 | M4：`danmaku-engine`（11 测试）+ GPUI canvas 弹幕 + 设置行 + 暂停冻结 |
+| 2026-12-30 | 升级 gpui-kit 0.12.0 → 1.2.0（底层官方 gpui 0.3.0）；`open_window` 改异步 `detach_and_log_err`，文档/测试更新 |
 | 2026-12-01 | GUI 冒烟测试抽象进 `tests/common/desktop.rs`，新增 `scripts/gui-smoke.sh` / `perf-gui.sh` |
 | 2026-12-01 | 播放优化：按显示尺寸降采样 + bilinear + 换帧释放纹理，1080p60 从 105% 降到 ~60% 单核 |
 | 2026-12-01 | 版本 `0.5.0`；CI 全绿（check + 无头播放 + release 构建）；tag `v0.5.0-gpui` 存档 |

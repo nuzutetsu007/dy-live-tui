@@ -46,10 +46,10 @@ DY_LIVE_AUTOPLAY=/tmp/video.mp4 cargo run -p dy-live-gui   # 跳过网络直接�
 
 - GUI 链接系统 libmpv：按 README / CI 的 apt 列表装 `libmpv-dev`、Wayland/xkbcommon、
   Vulkan、fontconfig/freetype、ALSA、clang/pkg-config。缺 libmpv 时连 `cargo test --all` 都会链接失败。
-- Rust ≥ 1.92。`gpui-kit = "=0.12.0"`（对应 gpui-pre 0.3.15）、
+- Rust ≥ 1.92。`gpui-kit = "=1.2.0"`（对应官方 gpui 0.3.0）、
   `rsmpv = "=0.2.1"` + `features = ["render"]`、`image = 0.25` 都是**故意精确锁**的；
   升级必须单独验证，并只使用该版本存在的 API。
-- GPUI Kit 0.12.0 的文档镜像在 `refs/gpui-kit/0.12.0/`（gitignored，本地有才查）。
+- GPUI Kit 1.2.0 的文档镜像在 `refs/gpui-kit/1.2.0/`（gitignored，本地有才查）。
 
 ## GUI 架构（改代码前先看）
 
