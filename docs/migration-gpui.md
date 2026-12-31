@@ -2,8 +2,8 @@
 
 > 这份文档是迁移的唯一事实来源。上下文被压缩后，先读这里，再动代码。
 >
-> 最后更新：2026-12-01
-> 当前分支：`feat/gpui-mpv`（从 `master` 的 `v0.4.0-tui` 切出）
+> 最后更新：2027-01-01
+> 当前分支：`master`（GPUI Kit 1.2.0 路线已并入主线，v0.6.0 起）
 > 当前阶段：**功能与性能已收口**（M0–M6 完成；仅剩历史多选等可选优化）
 
 ---
@@ -333,3 +333,4 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
 - **存档**：
   - `v0.5.0-gpui` = GPUI Kit + 内嵌 libmpv + 弹幕的中间版本。
   - `v0.5.1-gpui` = 键盘控制对齐 TUI（vim）+ 逐条异步测速 + 同档位 FLV 优先。
+  - `v0.6.0` = GPUI Kit 1.2.0（gpui 0.3.0）并入 `master` 主线 + 弹幕透明度修复（缓存 key 含 alpha、调色板 0xRRGGBBAA）。

@@ -5,7 +5,7 @@
 
 ## 分支与边界
 
-- 当前开发分支是 `feat/gpui-mpv`；`master` 是 TUI-only 的 `v0.4.0-tui` 冻结快照。GUI 改动不要进 `master`。
+- 主线是 `master`（GPUI Kit 1.2.0 路线，v0.6.0 起）；`v0.4.0-tui` 及更早是 TUI-only 冻结快照。直接在 `master` 开发。
 - workspace：
   - `crates/core`：解析 / a_bogus 签名 / 找直播 / 历史 / 弹幕协议，无 UI。
   - `crates/tui`：旧 ratatui 前端，保留且必须始终能编、能测；不要顺手重构。
@@ -95,8 +95,8 @@ DY_LIVE_AUTOPLAY=/tmp/video.mp4 cargo run -p dy-live-gui   # 跳过网络直接�
 
 ## CI / 发布
 
-- CI 的 `push` 只监听 `master`，往 `feat/gpui-mpv` push **不会**自动跑。手动触发：
-  `gh workflow run ci.yml --ref feat/gpui-mpv`，再 `gh run watch <id>`。
+- CI 的 `push` 只监听 `master`；push `master` 即自动跑，或手动
+  `gh workflow run ci.yml --ref master`，再 `gh run watch <id>`。
 - CI = fmt → clippy `-D warnings` → `cargo test --all --locked`；另一个 job 做 debug GUI +
   ffmpeg `--probe` 帧校验 + `cargo build --release --locked`。
 - 发布：tag `v*` 触发 `release.yml`。Linux x86_64/aarch64 打 TUI+GUI，macOS arm 只打 TUI；
