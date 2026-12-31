@@ -148,11 +148,11 @@ fn chat_status_text(status: &live_danmaku::ws::Status) -> String {
 fn chat_color(seed: &str) -> u32 {
     const PALETTE: [u32; 6] = [
         0xFFFF_FFFF,
-        0xFFFF_E066,
-        0xFF7F_DBFF,
-        0xFFFF_9EC4,
-        0xFF9A_E6B4,
-        0xFFD6_BCFA,
+        0xFFE0_66FF,
+        0x7FDB_FFFF,
+        0xFF9E_C4FF,
+        0x9AE6_B4FF,
+        0xD6BC_FAFF,
     ];
     let mut hash = 2_166_136_261u32;
     for byte in seed.bytes() {
@@ -905,7 +905,7 @@ impl DyLive {
                 } else {
                     format!("{user} 送出 {name}")
                 };
-                self.push_danmaku(id, text, 0xFFF0_C040, DanmakuMode::Scroll, window);
+                self.push_danmaku(id, text, 0xF0C0_40FF, DanmakuMode::Scroll, window);
             }
             live_danmaku::protocol::Event::Online(value) => self.online = Some(value),
         }
@@ -921,6 +921,7 @@ impl DyLive {
     ) {
         let font_size = px(self.danmaku_config.font_size);
         let hsla: Hsla = rgba(color).into();
+        let hsla = hsla.opacity(self.danmaku_config.opacity);
         let width = self
             .dm_cache
             .borrow_mut()
@@ -1842,6 +1843,7 @@ impl DyLive {
                                     this.danmaku_config.opacity =
                                         (this.danmaku_config.opacity - 0.1).clamp(0.2, 1.0);
                                     this.danmaku.set_config(this.danmaku_config.clone());
+                                    this.dm_cache.borrow_mut().clear();
                                     cx.notify();
                                 })),
                         )
@@ -1859,6 +1861,7 @@ impl DyLive {
                                     this.danmaku_config.opacity =
                                         (this.danmaku_config.opacity + 0.1).clamp(0.2, 1.0);
                                     this.danmaku.set_config(this.danmaku_config.clone());
+                                    this.dm_cache.borrow_mut().clear();
                                     cx.notify();
                                 })),
                         ),

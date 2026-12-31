@@ -1,7 +1,7 @@
 //! 弹幕的文字 shaping 缓存与绘制。
 //!
 //! GPUI 没有 stroke 文本，描边通过把同一行文字在四个方向偏移后先画深色、
-//! 再画正文实现。ShapedLine 按 (文本, 颜色, 字号) 缓存，动画只改坐标。
+//! 再画正文实现。ShapedLine 按 (文本, 描边标记, 颜色, 字号, 生效 alpha) 缓存，动画只改坐标。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,19 +12,31 @@ use gpui_kit::*;
 
 #[derive(Default)]
 pub struct DanmakuCache {
-    lines: HashMap<(String, u32, u32), ShapedLine>,
+    // (文本, 是否描边, 颜色 key, 字号 bits, 生效 alpha bits)
+    lines: HashMap<(String, bool, u32, u32, u32), ShapedLine>,
 }
 
 impl DanmakuCache {
+    pub fn clear(&mut self) {
+        self.lines.clear();
+    }
+
     pub fn line(
         &mut self,
         text: &str,
+        is_outline: bool,
         color_key: u32,
         color: Hsla,
         font_size: Pixels,
         window: &mut Window,
     ) -> &ShapedLine {
-        let key = (text.to_string(), color_key, font_size.as_f32().to_bits());
+        let key = (
+            text.to_string(),
+            is_outline,
+            color_key,
+            font_size.as_f32().to_bits(),
+            color.a.to_bits(),
+        );
         if !self.lines.contains_key(&key) {
             if self.lines.len() > 1_200 {
                 self.lines.clear();
@@ -56,7 +68,7 @@ impl DanmakuCache {
         font_size: Pixels,
         window: &mut Window,
     ) -> f32 {
-        self.line(text, color_key, color, font_size, window)
+        self.line(text, false, color_key, color, font_size, window)
             .width()
             .as_f32()
     }
@@ -85,10 +97,9 @@ pub fn paint_items(
         let color: Hsla = rgba(item.color).into();
         let color = color.opacity(item.opacity);
         let outline = outline.opacity(item.opacity);
-        let outline_key = 0u32;
 
         for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            let line = cache.line(&item.text, outline_key, outline, font_size, window);
+            let line = cache.line(&item.text, true, 0, outline, font_size, window);
             let _ = line.paint(
                 point(x + offset * dx, y + offset * dy),
                 lane_height,
@@ -99,7 +110,7 @@ pub fn paint_items(
             );
         }
 
-        let line = cache.line(&item.text, item.color, color, font_size, window);
+        let line = cache.line(&item.text, false, item.color, color, font_size, window);
         let _ = line.paint(point(x, y), lane_height, TextAlign::Left, None, window, cx);
     }
 }
