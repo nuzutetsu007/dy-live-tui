@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "danmaku-engine"
-version = "0.6.0"
+version = "0.6.1"
 
 [[package]]
 name = "darling"
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "dy-live-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "flate2",
  "getrandom 0.2.17",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "dy-live-gui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "danmaku-engine",
  "dy-live-core",
@@ -1494,7 +1494,7 @@ dependencies = [
 
 [[package]]
 name = "dy-live-tui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "crossterm",
  "dy-live-core",

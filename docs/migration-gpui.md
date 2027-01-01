@@ -334,3 +334,4 @@ curl -s https://gpui-kit.com/sitemap.xml | grep -o '<loc>[^<]*</loc>' | sed 's#<
   - `v0.5.0-gpui` = GPUI Kit + 内嵌 libmpv + 弹幕的中间版本。
   - `v0.5.1-gpui` = 键盘控制对齐 TUI（vim）+ 逐条异步测速 + 同档位 FLV 优先。
   - `v0.6.0` = GPUI Kit 1.2.0（gpui 0.3.0）并入 `master` 主线 + 弹幕透明度修复（缓存 key 含 alpha、调色板 0xRRGGBBAA）。
+  - `v0.6.1` = 弹幕字体统一（measure/paint 同一显式 Font，修「有的描边加粗」）+ 含 emoji 的弹幕不再叠 4 遍描边。
