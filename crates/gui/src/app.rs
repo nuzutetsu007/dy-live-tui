@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::danmaku::{paint_items, DanmakuCache};
+use crate::danmaku::{paint_items, DanmakuCache, DanmakuText};
 use crate::player::{fmt_time, Player};
 use danmaku_engine::{Config as DanmakuConfig, Engine, Item as DanmakuItem, Mode as DanmakuMode};
 use dy_live_core::danmaku as live_danmaku;
@@ -163,6 +163,20 @@ fn chat_color(seed: &str) -> u32 {
         0xFFFF_FFFF
     } else {
         PALETTE[(hash as usize / 10) % PALETTE.len()]
+    }
+}
+
+/// 弹幕统一用主题字体 + SEMIBOLD。
+///
+/// 显式构造并同时传给 `measure`（帧回调，环境文本样式是空的 `.SystemUIFont`）
+/// 和 `paint_items`（canvas，继承根 surface 的主题字体），避免两边解析出不同的
+/// 字体族/字重导致正文与描边字形不一致。每次从当前主题取，主题字体变化后新 key 自然失效。
+fn dm_text(cx: &App, font_size: f32) -> DanmakuText {
+    let mut font = gpui_kit::font(cx.theme().font_family.clone());
+    font.weight = FontWeight::SEMIBOLD;
+    DanmakuText {
+        font,
+        font_size: px(font_size),
     }
 }
 
@@ -771,7 +785,8 @@ impl DyLive {
                 // 让 mpv 按实际显示尺寸渲染，而不是回读整张 1080p。
                 player.set_display_size(disp_w, disp_h);
             }
-            self.drain_chat(window);
+            let text_style = dm_text(cx, self.danmaku_config.font_size);
+            self.drain_chat(window, &text_style);
         }
         self.danmaku.advance(self.dm_clock_ms);
         cx.notify();
@@ -863,7 +878,7 @@ impl DyLive {
         }
     }
 
-    fn drain_chat(&mut self, window: &mut Window) {
+    fn drain_chat(&mut self, window: &mut Window, text_style: &DanmakuText) {
         let mut notices = Vec::new();
         if let Some(feed) = self.chat.as_ref() {
             while let Ok(notice) = feed.rx.try_recv() {
@@ -877,21 +892,26 @@ impl DyLive {
                 }
                 live_danmaku::ws::Notice::Events(events) => {
                     for event in events {
-                        self.push_chat_event(event, window);
+                        self.push_chat_event(event, window, text_style);
                     }
                 }
             }
         }
     }
 
-    fn push_chat_event(&mut self, event: live_danmaku::protocol::Event, window: &mut Window) {
+    fn push_chat_event(
+        &mut self,
+        event: live_danmaku::protocol::Event,
+        window: &mut Window,
+        text_style: &DanmakuText,
+    ) {
         match event {
             live_danmaku::protocol::Event::Chat { user, text, id, .. } => {
                 if text.trim().is_empty() {
                     return;
                 }
                 let color = chat_color(&user);
-                self.push_danmaku(id, text, color, DanmakuMode::Scroll, window);
+                self.push_danmaku(id, text, color, DanmakuMode::Scroll, window, text_style);
             }
             live_danmaku::protocol::Event::Gift {
                 user,
@@ -905,7 +925,14 @@ impl DyLive {
                 } else {
                     format!("{user} 送出 {name}")
                 };
-                self.push_danmaku(id, text, 0xF0C0_40FF, DanmakuMode::Scroll, window);
+                self.push_danmaku(
+                    id,
+                    text,
+                    0xF0C0_40FF,
+                    DanmakuMode::Scroll,
+                    window,
+                    text_style,
+                );
             }
             live_danmaku::protocol::Event::Online(value) => self.online = Some(value),
         }
@@ -918,14 +945,14 @@ impl DyLive {
         color: u32,
         mode: DanmakuMode,
         window: &mut Window,
+        text_style: &DanmakuText,
     ) {
-        let font_size = px(self.danmaku_config.font_size);
         let hsla: Hsla = rgba(color).into();
         let hsla = hsla.opacity(self.danmaku_config.opacity);
         let width = self
             .dm_cache
             .borrow_mut()
-            .measure(&text, color, hsla, font_size, window);
+            .measure(&text, color, hsla, text_style, window);
         let id = if id.is_empty() {
             self.dm_seq = self.dm_seq.wrapping_add(1);
             format!("local-{}", self.dm_seq)
@@ -1370,12 +1397,20 @@ impl DyLive {
         let video: AnyElement = match frame {
             Some(frame) => {
                 let cache = self.dm_cache.clone();
-                let font_size = px(self.danmaku_config.font_size);
+                let text_style = dm_text(cx, self.danmaku_config.font_size);
                 let lane_height = px(self.danmaku_config.lane_height());
                 let overlay = canvas(
                     move |_bounds, _window, _cx| (),
                     move |bounds, _state, window, cx| {
-                        paint_items(&visible, &cache, bounds, font_size, lane_height, window, cx);
+                        paint_items(
+                            &visible,
+                            &cache,
+                            bounds,
+                            &text_style,
+                            lane_height,
+                            window,
+                            cx,
+                        );
                     },
                 );
                 div()
